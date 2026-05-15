@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+*.egg
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node (frontend)
+frontend/node_modules/
+frontend/.next/
+frontend/dist/
+
+# Probe data and captured activations
+probes/
+activations/
+*.npz
+*.npy
+*.bin
+/dev/shm symlinks are runtime-only
+
+# Logs
+*.log
+nohup.out
+
+# Local config
+.env
+.env.local

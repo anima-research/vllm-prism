@@ -1,0 +1,9 @@
+{
+  "name": "prism-chat",
+  "description": "Web frontend for the vllm-prism probe server",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  }
+}

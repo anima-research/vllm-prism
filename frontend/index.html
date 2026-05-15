@@ -1,0 +1,2637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Emotion Probe Chat</title>
+<script src="vendor/tailwind.js"></script>
+<script src="vendor/react.production.min.js"></script>
+<script src="vendor/react-dom.production.min.js"></script>
+<script src="vendor/babel.min.js"></script>
+<script src="vendor/chart.min.js"></script>
+<script src="vendor/hammer.min.js"></script>
+<script src="vendor/chartjs-plugin-zoom.min.js"></script>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: 'SF Mono','Menlo','Consolas', monospace; background: #0a0a0f; color: #c8c8d0; overflow: hidden; }
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2a2a3a; border-radius: 3px; }
+.token-span { cursor: pointer; border-radius: 2px; white-space: pre-wrap; word-break: break-word; line-height: 1.7; }
+.token-span:hover { outline: 1px solid rgba(99,102,241,0.4); }
+.token-selected { outline: 1px solid rgba(99,102,241,0.7) !important; }
+.probe-row { display:flex; align-items:center; gap:6px; padding:3px 8px; cursor:pointer; border-radius:4px; font-size:12px; transition: background 0.1s; }
+.probe-row:hover { background: rgba(255,255,255,0.04); }
+.probe-row.active { background: rgba(99,102,241,0.15); border-left: 2px solid #6366f1; }
+@keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.3} }
+.typing-cursor { animation: blink 1s ease-in-out infinite; color: #6366f1; }
+.modal-overlay { position:fixed; inset:0; background:rgba(0,0,0,0.6); display:flex; align-items:center; justify-content:center; z-index:100; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {useState, useEffect, useRef, useCallback, useMemo} = React;
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2,8); }
+function clamp(v,lo,hi) { return Math.max(lo, Math.min(hi, v)); }
+function save(k,v) { localStorage.setItem(k, JSON.stringify(v)); }
+function load(k,fb) { try{const v=localStorage.getItem(k);return v?JSON.parse(v):fb}catch(e){return fb} }
+
+// ── IndexedDB wrapper (session storage — no size limit) ───────────────────
+const IDB_NAME = 'epc';
+const IDB_VERSION = 1;
+const IDB_STORE = 'sessions';
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGetAll() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).getAll();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(session) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(session);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDelete(id) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbPutAll(sessions) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    for (const s of sessions) store.put(s);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+// Exponential slider: fine control near zero, expands toward extremes
+// Maps slider [0, N] through sinh for symmetric exponential around zero
+const EXP_STEPS = 1000;
+const EXP_K = 5; // curvature: higher = more resolution near zero
+function expToVal(pos, maxAbs) {
+  const t = (pos / EXP_STEPS) * 2 - 1; // [-1, 1]
+  return maxAbs * Math.sinh(t * EXP_K) / Math.sinh(EXP_K);
+}
+function valToExp(val, maxAbs) {
+  const norm = clamp(val / maxAbs, -1, 1) * Math.sinh(EXP_K);
+  const t = Math.asinh(norm) / EXP_K; // [-1, 1]
+  return clamp(Math.round(((t + 1) / 2) * EXP_STEPS), 0, EXP_STEPS);
+}
+
+function ExpSlider({value, maxAbs, onChange, label}) {
+  const pos = valToExp(value, maxAbs);
+  return (
+    <div className="flex items-center gap-1.5">
+      {label && <span className="text-gray-500 text-[10px]">{label}</span>}
+      <input type="range" min={0} max={EXP_STEPS} step={1} value={pos}
+        onChange={e => onChange(parseFloat(expToVal(parseInt(e.target.value), maxAbs).toPrecision(4)))}
+        className="flex-1 h-1 accent-indigo-500" />
+      <input type="number" value={value} step="0.5"
+        onChange={e => onChange(parseFloat(e.target.value)||0)}
+        className="w-16 bg-gray-900 text-gray-300 text-right px-1 py-0.5 rounded border border-gray-800 text-[10px] focus:outline-none font-mono" />
+    </div>
+  );
+}
+
+function probeColor(value, scale) {
+  if (!scale) return 'transparent';
+  const t = clamp(Math.abs(value)/scale, 0, 1);
+  if (value > 0.001) return `rgba(255,100,100,${(t*0.85).toFixed(3)})`;
+  if (value < -0.001) return `rgba(77,171,247,${(t*0.85).toFixed(3)})`;
+  return 'transparent';
+}
+
+function autoScale(probeMatrix, idx) {
+  if (!probeMatrix?.length) return 1;
+  const abs = probeMatrix.map(p => Math.abs(p?.[idx] ?? 0)).sort((a,b)=>a-b);
+  return abs[Math.min(Math.floor(abs.length*0.95), abs.length-1)] || 1;
+}
+
+function makeSession(name) {
+  return { id:uid(), name:name||'New chat', created:Date.now(), systemPrompt:'', messageMap:{}, activeLeaf:null };
+}
+
+// Filter active interventions from a list or single object
+function activeInterventions(list) {
+  if (!list) return [];
+  const arr = Array.isArray(list) ? list : [list];
+  return arr.filter(i => i && i.type && i.type !== 'none');
+}
+
+// ── Tree helpers ───────────────────────────────────────────────────────────
+function migrateToTree(session) {
+  if (session.messageMap && Object.keys(session.messageMap).length > 0) return session;
+  if (!session.messages?.length) return {...session, messageMap:{}, activeLeaf:null};
+  const map = {};
+  let prevId = null;
+  for (const msg of session.messages) {
+    const id = msg.id || uid();
+    map[id] = {...msg, id, parentId:prevId, childIds:[]};
+    if (prevId && map[prevId]) {
+      map[prevId] = {...map[prevId], childIds:[id]};
+    }
+    prevId = id;
+  }
+  const {messages, ...rest} = session;
+  return {...rest, messageMap:map, activeLeaf:prevId};
+}
+
+function getThread(messageMap, leafId) {
+  if (!messageMap || !leafId) return [];
+  const path = [];
+  let id = leafId;
+  while (id && messageMap[id]) {
+    path.unshift(messageMap[id]);
+    id = messageMap[id].parentId;
+  }
+  return path;
+}
+
+function getDeepestLeaf(messageMap, startId) {
+  if (!messageMap || !startId || !messageMap[startId]) return startId;
+  let id = startId;
+  while (messageMap[id]?.childIds?.length) {
+    id = messageMap[id].childIds[messageMap[id].childIds.length - 1];
+  }
+  return id;
+}
+
+function getSiblingIds(messageMap, msgId) {
+  const msg = messageMap[msgId];
+  if (!msg) return [msgId];
+  if (!msg.parentId) {
+    return Object.values(messageMap)
+      .filter(m => !m.parentId)
+      .sort((a,b) => (a.timestamp||0) - (b.timestamp||0))
+      .map(m => m.id);
+  }
+  return messageMap[msg.parentId]?.childIds || [msgId];
+}
+
+// Persist sessions
+function toStorage(sessions, full=true) {
+  return sessions.map(s => {
+    const mapEntries = {};
+    for (const [id, m] of Object.entries(s.messageMap || {})) {
+      const base = {id:m.id, role:m.role, content:m.content, rolledBack:m.rolledBack,
+        timestamp:m.timestamp, intervention:m.intervention||null, backend:m.backend||null,
+        parentId:m.parentId||null, childIds:m.childIds||[]};
+      if (m.promptTokenIds) base.promptTokenIds = m.promptTokenIds;
+      if (m.responseTokenIds) base.responseTokenIds = m.responseTokenIds;
+      if (full && m.tokens?.length) {
+        base.tokens = m.tokens;
+        base.probeData = m.probeData;
+        base.probeNames = m.probeNames;
+      }
+      mapEntries[id] = base;
+    }
+    return {...s, messageMap:mapEntries};
+  });
+}
+
+// ── SSE Streaming ──────────────────────────────────────────────────────────
+async function* streamChat(baseUrl, apiMessages, opts, signal) {
+  const body = { messages:apiMessages, stream:true, max_tokens:opts.maxTokens??1024, temperature:opts.temperature??0.7, probes:[] };
+  if (opts.intervention) {
+    // Single intervention or array of interventions
+    const intv = Array.isArray(opts.intervention) ? opts.intervention : [opts.intervention];
+    const active = intv.filter(i => i && i.type !== 'none');
+    if (active.length === 1) body.intervention = active[0];
+    else if (active.length > 1) body.intervention = active;
+  }
+  const resp = await fetch(`${baseUrl}/v1/chat/completions`, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal,
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${(await resp.text().catch(()=>'')).slice(0,200)}`);
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, {stream:true});
+    const lines = buf.split('\n');
+    buf = lines.pop() || '';
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t.startsWith('data: ')) continue;
+      const p = t.slice(6);
+      if (p === '[DONE]') return;
+      try { yield JSON.parse(p); } catch(e) {}
+    }
+  }
+}
+
+// ── Tooltip (multi-column, one per visible probe set) ──────────────────────
+function Tooltip({hover, messages, probeSets, tooltipSets, activeProbeSet, activeProbeIndex}) {
+  if (!hover) return null;
+  const msg = messages[hover.msgIdx];
+  if (!msg) return null;
+  const token = msg.tokens?.[hover.tokenIdx];
+  if (!token) return null;
+
+  // Collect columns: each visible probe set that has data for this token
+  const columns = [];
+  for (const name of (tooltipSets || [])) {
+    const ps = probeSets?.[name];
+    const vals = msg.probeData?.[name]?.[hover.tokenIdx];
+    if (!ps?.labels?.length || !vals || !Array.isArray(vals)) continue;
+    const sorted = ps.labels.map((l,i) => ({l, v:vals[i]??0})).sort((a,b) => b.v - a.v);
+    columns.push({name, sorted, top: sorted.slice(0,4), bot: sorted.slice(-3)});
+  }
+
+  // Active probe value
+  const activeVals = msg.probeData?.[activeProbeSet]?.[hover.tokenIdx];
+  const activeLabel = probeSets?.[activeProbeSet]?.labels?.[activeProbeIndex];
+  const activeVal = activeVals?.[activeProbeIndex];
+
+  if (!columns.length && activeVal == null) return null;
+
+  return (
+    <div style={{position:'fixed', left:hover.x+12, top:hover.y-10, zIndex:90, pointerEvents:'none', maxWidth:'80vw'}}
+      className="bg-gray-900/95 border border-gray-700 rounded-lg px-3 py-2 text-[11px] shadow-xl backdrop-blur">
+      <div className="font-bold text-slate-200 mb-1">"{token.replace(/\n/g,'\\n')}"</div>
+      {activeVal != null && (
+        <div className="text-indigo-400 mb-1.5">{activeLabel}: {activeVal.toFixed(3)}</div>
+      )}
+      <div className="flex gap-3">
+        {columns.map(col => (
+          <div key={col.name} className="min-w-0">
+            <div className="text-gray-500 text-[9px] mb-0.5 truncate">{col.name}</div>
+            <div className="text-green-400/80">
+              {col.top.map(p => <div key={p.l} className="truncate">{p.l}: +{p.v.toFixed(2)}</div>)}
+            </div>
+            <div className="text-blue-400/80 mt-0.5">
+              {col.bot.map(p => <div key={p.l} className="truncate">{p.l}: {p.v.toFixed(2)}</div>)}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Heatmap Bar ────────────────────────────────────────────────────────────
+function HeatmapBar({hover, messages, probeLabels, onSelectProbe, activeProbeSet}) {
+  const [tipIdx, setTipIdx] = useState(null);
+  const probes = hover && messages[hover.msgIdx]?.probeData?.[activeProbeSet]?.[hover.tokenIdx];
+  if (!probes || !Array.isArray(probes) || !probeLabels.length) {
+    return (
+      <div className="h-[52px] border-t border-gray-800 flex items-center justify-center text-xs text-gray-600">
+        Hover a token to see its emotional fingerprint
+      </div>
+    );
+  }
+  const indices = probeLabels.map((_,i)=>i).sort((a,b) => probes[b]-probes[a]);
+  const maxAbs = Math.max(...probes.map(Math.abs)) || 1;
+
+  return (
+    <div className="h-[52px] border-t border-gray-800 flex flex-col">
+      <div className="flex-1 flex relative">
+        {indices.map(i => {
+          const v = probes[i];
+          const t = clamp(Math.abs(v)/maxAbs, 0, 1);
+          const bg = v > 0 ? `rgba(255,100,100,${t})` : `rgba(77,171,247,${t})`;
+          return (
+            <div key={i} style={{flex:1, backgroundColor:bg}}
+              className="cursor-pointer hover:opacity-70 relative"
+              onClick={() => onSelectProbe(i)}
+              onMouseEnter={() => setTipIdx(i)}
+              onMouseLeave={() => setTipIdx(null)} />
+          );
+        })}
+      </div>
+      <div className="h-4 px-2 text-[10px] text-gray-500 flex justify-between items-center">
+        <span>+ positive</span>
+        {tipIdx !== null && <span className="text-gray-300">{probeLabels[tipIdx]}: {probes[tipIdx].toFixed(3)}</span>}
+        <span>- negative</span>
+      </div>
+    </div>
+  );
+}
+
+// ── Selection Info ─────────────────────────────────────────────────────────
+function SelectionInfo({sel, messages, probeLabels, onSelectProbe, activeProbeSet}) {
+  if (!sel) return null;
+  const msg = messages[sel.msgIdx];
+  if (!msg?.probeData?.[activeProbeSet]) return null;
+  const data = msg.probeData[activeProbeSet].slice(sel.start, sel.end+1);
+  if (!data.length) return null;
+
+  // Average probes across selected tokens
+  const nProbes = probeLabels.length;
+  const avg = new Array(nProbes).fill(0);
+  for (const row of data) for (let i=0; i<nProbes; i++) avg[i] += (row[i]??0)/data.length;
+  const sorted = probeLabels.map((l,i) => ({l,i,v:avg[i]})).sort((a,b) => b.v-a.v);
+
+  return (
+    <div className="border-t border-gray-800 p-2">
+      <div className="text-[10px] text-gray-500 mb-1">Selection ({data.length} tokens)</div>
+      <div className="text-[11px]">
+        <div className="text-green-400/80 mb-1">
+          {sorted.slice(0,8).map(p => (
+            <div key={p.l} className="flex justify-between cursor-pointer hover:text-green-300"
+              onClick={() => onSelectProbe(p.i)}>
+              <span>{p.l}</span><span>+{p.v.toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+        <div className="text-blue-400/80">
+          {sorted.slice(-5).reverse().map(p => (
+            <div key={p.l} className="flex justify-between cursor-pointer hover:text-blue-300"
+              onClick={() => onSelectProbe(p.i)}>
+              <span>{p.l}</span><span>{p.v.toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Probe Trajectory Chart (full-screen overlay) ───────────────────────────
+const CHART_COLORS = [
+  '#6366f1','#f43f5e','#10b981','#f59e0b','#8b5cf6','#06b6d4','#ec4899','#84cc16',
+  '#ef4444','#14b8a6','#a855f7','#eab308','#3b82f6','#d946ef','#22c55e','#f97316',
+];
+
+function ProbeChart({show, onClose, messages, probeSets, sessionId}) {
+  const canvasRef = useRef(null);
+  const chartRef = useRef(null);
+  const [search, setSearch] = useState('');
+  const storageKey = `epc_chart_probes_${sessionId}`;
+  const [selectedProbes, setSelectedProbes] = useState(() => load(storageKey, []));
+  const [maWindow, setMaWindow] = useState(20);
+  const [maWindow2, setMaWindow2] = useState(80);
+  const [showKalman, setShowKalman] = useState(false);
+  const [kalmanWindow, setKalmanWindow] = useState(20);
+  const [kalmanWindow2, setKalmanWindow2] = useState(80);
+
+  // Persist selections
+  useEffect(() => { if (selectedProbes.length) save(storageKey, selectedProbes); }, [selectedProbes, storageKey]);
+
+  // All available probes across all probe sets: {key: "setName:idx", label: "setName:label"}
+  const allProbes = useMemo(() => {
+    const list = [];
+    for (const [setName, ps] of Object.entries(probeSets || {})) {
+      for (let i = 0; i < ps.labels.length; i++) {
+        list.push({key: `${setName}:${i}`, setName, idx: i, label: ps.labels[i], fullLabel: `${setName}:${ps.labels[i]}`});
+      }
+    }
+    return list;
+  }, [probeSets]);
+
+  // Build chart data: concatenate all tokens (user + assistant) that have probe data
+  const chartData = useMemo(() => {
+    if (!selectedProbes.length) return null;
+    const probedMsgs = messages.filter(m => !m.rolledBack && m.tokens?.length && Object.keys(m.probeData||{}).length);
+    if (!probedMsgs.length) return null;
+
+    const labels = []; // token labels for x-axis
+    const boundaries = []; // message boundary positions
+    const userRegions = []; // [{start, end}] for shading user turn regions
+    let pos = 0;
+
+    // Build datasets: one per selected probe
+    const datasets = selectedProbes.map((probeKey, ci) => ({
+      key: probeKey,
+      label: allProbes.find(p => p.key === probeKey)?.fullLabel || probeKey,
+      data: [],
+      borderColor: CHART_COLORS[ci % CHART_COLORS.length] + '25',
+      backgroundColor: CHART_COLORS[ci % CHART_COLORS.length] + '90',
+      pointRadius: 2,
+      pointHoverRadius: 4,
+      showLine: true,
+      borderWidth: 1,
+      tension: 0.2,
+    }));
+
+    let isFirstMsg = true;
+    for (const msg of probedMsgs) {
+      if (pos > 0) boundaries.push(pos);
+      const regionStart = pos;
+      // Skip first 5 tokens from first user message (system template + attention sink)
+      const startTi = (isFirstMsg && msg.role === 'user') ? 5 : 0;
+      isFirstMsg = false;
+      for (let ti = startTi; ti < msg.tokens.length; ti++) {
+        const tok = msg.tokens[ti];
+        // Skip special/template tokens (BOS, EOS, role markers, etc.)
+        if (/^<[\|｜].*[\|｜]>$/.test(tok) || tok === '<s>' || tok === '</s>') continue;
+        labels.push(tok.replace(/\n/g, '\\n'));
+        for (const ds of datasets) {
+          const [setName, idxStr] = ds.key.split(':');
+          const idx = parseInt(idxStr);
+          const val = msg.probeData?.[setName]?.[ti]?.[idx] ?? null;
+          ds.data.push({x: pos, y: val});
+        }
+        pos++;
+      }
+      if (msg.role === 'user') userRegions.push({start: regionStart, end: pos});
+    }
+
+    // Compute moving average datasets
+    function computeMA(rawDatasets, window, label, width) {
+      if (window <= 1) return [];
+      return rawDatasets.map((ds, ci) => {
+        const raw = ds.data;
+        const maData = [];
+        for (let i = 0; i < raw.length; i++) {
+          const lo = Math.max(0, i - Math.floor(window / 2));
+          const hi = Math.min(raw.length, lo + window);
+          let sum = 0, n = 0;
+          for (let j = lo; j < hi; j++) {
+            if (raw[j].y != null) { sum += raw[j].y; n++; }
+          }
+          if (n > 0) maData.push({x: raw[i].x, y: sum / n});
+        }
+        return {
+          key: ds.key + '_' + label,
+          label: ds.label + ` (MA ${window})`,
+          data: maData,
+          borderColor: CHART_COLORS[ci % CHART_COLORS.length],
+          backgroundColor: 'transparent',
+          pointRadius: 0,
+          showLine: true,
+          borderWidth: width,
+          tension: 0.3,
+        };
+      });
+    }
+    datasets.push(...computeMA(datasets, maWindow, 'ma1', 2));
+    datasets.push(...computeMA(datasets.filter(d => !d.key.includes('_ma')), maWindow2, 'ma2', 3));
+
+    // Kalman bandpass: fast smoother − slow smoother + innovations
+    if (showKalman) {
+      function kalmanRTS(obs, window) {
+        const n = obs.length;
+        const diffs = [];
+        for (let i = 1; i < n; i++) {
+          if (obs[i] != null && obs[i-1] != null) diffs.push(Math.abs(obs[i] - obs[i-1]));
+        }
+        diffs.sort((a, b) => a - b);
+        const mad = diffs[Math.floor(diffs.length / 2)] || 1;
+        const R = (mad / 0.6745) ** 2;
+        const Q = 4 * R / (window * window);
+
+        const xf = new Array(n), Pf = new Array(n), innov = new Array(n);
+        xf[0] = obs[0] ?? 0; Pf[0] = R; innov[0] = 0;
+        for (let t = 1; t < n; t++) {
+          const xp = xf[t-1], Pp = Pf[t-1] + Q;
+          if (obs[t] != null) {
+            const K = Pp / (Pp + R);
+            innov[t] = obs[t] - xp;
+            xf[t] = xp + K * innov[t];
+            Pf[t] = (1 - K) * Pp;
+          } else { innov[t] = 0; xf[t] = xp; Pf[t] = Pp; }
+        }
+        const xs = new Array(n);
+        xs[n-1] = xf[n-1];
+        for (let t = n - 2; t >= 0; t--) {
+          const L = Pf[t] / (Pf[t] + Q);
+          xs[t] = xf[t] + L * (xs[t+1] - xf[t]);
+        }
+        return {smoothed: xs, innovations: innov};
+      }
+
+      const rawDs = datasets.filter(d => !d.key.includes('_ma'));
+      for (let ci = 0; ci < rawDs.length; ci++) {
+        const raw = rawDs[ci].data;
+        if (raw.length < 3) continue;
+        const obs = raw.map(p => p.y);
+        const color = CHART_COLORS[ci % CHART_COLORS.length];
+
+        // Fast and slow Kalman smoothers → bandpass = fast − slow
+        const fast = kalmanRTS(obs, kalmanWindow);
+        const slow = kalmanRTS(obs, kalmanWindow2);
+
+        datasets.push({
+          key: rawDs[ci].key + '_kbp',
+          label: rawDs[ci].label + ` (K\u0394 ${kalmanWindow}/${kalmanWindow2})`,
+          data: fast.smoothed.map((y, i) => ({x: raw[i].x, y: y - slow.smoothed[i]})),
+          borderColor: color,
+          backgroundColor: 'transparent',
+          pointRadius: 0, showLine: true, borderWidth: 2.5, borderDash: [6, 3], tension: 0.1,
+        });
+        datasets.push({
+          key: rawDs[ci].key + '_innov',
+          label: rawDs[ci].label + ' (Innov)',
+          data: fast.innovations.map((y, i) => ({x: raw[i].x, y})),
+          borderColor: color + '40',
+          backgroundColor: color + '25',
+          pointRadius: 1.5, showLine: false, borderWidth: 0,
+        });
+      }
+    }
+
+    return {labels, datasets, boundaries, userRegions};
+  }, [messages, selectedProbes, allProbes, maWindow, maWindow2, showKalman, kalmanWindow, kalmanWindow2]);
+
+  // Render/update chart
+  useEffect(() => {
+    if (!show || !canvasRef.current) return;
+    if (chartRef.current) { chartRef.current.destroy(); chartRef.current = null; }
+    if (!chartData) return;
+
+    const boundaryPlugin = {
+      id: 'msgBoundaries',
+      afterDraw(chart) {
+        const ctx = chart.ctx;
+        const xScale = chart.scales.x;
+        const yScale = chart.scales.y;
+        ctx.save();
+        // Shade user turn regions
+        ctx.fillStyle = 'rgba(99,102,241,0.04)';
+        for (const region of (chartData.userRegions || [])) {
+          const x1 = xScale.getPixelForValue(region.start);
+          const x2 = xScale.getPixelForValue(region.end);
+          ctx.fillRect(x1, yScale.top, x2 - x1, yScale.bottom - yScale.top);
+        }
+        // Draw message boundaries
+        ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        for (const b of chartData.boundaries) {
+          const x = xScale.getPixelForValue(b);
+          ctx.beginPath();
+          ctx.moveTo(x, yScale.top);
+          ctx.lineTo(x, yScale.bottom);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    };
+
+    chartRef.current = new Chart(canvasRef.current, {
+      type: 'scatter',
+      data: {datasets: chartData.datasets},
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: {mode: 'nearest', intersect: false, axis: 'x'},
+        plugins: {
+          legend: {position: 'top', labels: {color: '#94a3b8', font: {size: 11}}},
+          tooltip: {
+            backgroundColor: '#1e293b',
+            titleColor: '#e2e8f0',
+            bodyColor: '#94a3b8',
+            callbacks: {
+              title: items => {
+                const idx = Math.round(items[0]?.parsed?.x ?? 0);
+                return `"${chartData.labels[idx] || ''}"`;
+              },
+            }
+          },
+          zoom: {
+            pan: {enabled: true, mode: 'xy', modifierKey: null},
+            zoom: {
+              wheel: {enabled: true},
+              pinch: {enabled: true},
+              drag: {enabled: true, modifierKey: 'shift', backgroundColor: 'rgba(99,102,241,0.1)', borderColor: 'rgba(99,102,241,0.3)', borderWidth: 1},
+              mode: 'xy',
+            },
+          },
+        },
+        scales: {
+          x: {
+            type: 'linear',
+            ticks: {display: false},
+            grid: {color: 'rgba(255,255,255,0.03)'},
+            min: 0,
+            max: chartData.labels.length,
+          },
+          y: {
+            ticks: {color: '#64748b', font: {size: 10}},
+            grid: {color: 'rgba(255,255,255,0.05)'},
+          },
+        },
+      },
+      plugins: [boundaryPlugin],
+    });
+
+    return () => { if (chartRef.current) { chartRef.current.destroy(); chartRef.current = null; } };
+  }, [show, chartData]);
+
+  if (!show) return null;
+
+  const filtered = search
+    ? allProbes.filter(p => p.label.toLowerCase().includes(search.toLowerCase()) || p.setName.toLowerCase().includes(search.toLowerCase()))
+    : allProbes;
+
+  function toggle(key) {
+    setSelectedProbes(prev => prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]);
+  }
+
+  return (
+    <div className="fixed inset-0 z-[200] bg-[#0a0a0f]/95 flex flex-col" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+      {/* Header */}
+      <div className="flex items-center justify-between px-4 py-2 border-b border-gray-800 flex-shrink-0">
+        <h2 className="text-sm font-bold text-gray-200">Probe Trajectories</h2>
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] text-gray-600">{selectedProbes.length} probes selected</span>
+          <button onClick={() => setSelectedProbes([])} className="text-[10px] text-gray-600 hover:text-gray-400">clear</button>
+          <button onClick={() => chartRef.current?.resetZoom()} className="text-[10px] text-gray-600 hover:text-gray-400">reset zoom</button>
+          <span className="text-[10px] text-gray-600 ml-2">MA1</span>
+          <input type="range" min="1" max="200" step="1" value={maWindow}
+            onChange={e => setMaWindow(parseInt(e.target.value))}
+            className="w-16 h-1 accent-indigo-500" />
+          <span className="text-[10px] text-gray-500 w-6 tabular-nums">{maWindow}</span>
+          <span className="text-[10px] text-gray-600 ml-1">MA2</span>
+          <input type="range" min="1" max="200" step="1" value={maWindow2}
+            onChange={e => setMaWindow2(parseInt(e.target.value))}
+            className="w-16 h-1 accent-indigo-500" />
+          <span className="text-[10px] text-gray-500 w-6 tabular-nums">{maWindow2}</span>
+          <label className="flex items-center gap-1 text-[10px] text-gray-600 ml-2 cursor-pointer">
+            <input type="checkbox" checked={showKalman} onChange={e => setShowKalman(e.target.checked)}
+              className="accent-indigo-500 w-3 h-3" />
+            Kalman
+          </label>
+          {showKalman && (
+            <>
+              <input type="range" min="3" max="100" step="1" value={kalmanWindow}
+                onChange={e => setKalmanWindow(parseInt(e.target.value))}
+                className="w-12 h-1 accent-indigo-500" />
+              <span className="text-[10px] text-gray-500 w-4 tabular-nums">{kalmanWindow}</span>
+              <span className="text-[10px] text-gray-600">/</span>
+              <input type="range" min="3" max="200" step="1" value={kalmanWindow2}
+                onChange={e => setKalmanWindow2(parseInt(e.target.value))}
+                className="w-12 h-1 accent-indigo-500" />
+              <span className="text-[10px] text-gray-500 w-4 tabular-nums">{kalmanWindow2}</span>
+            </>
+          )}
+          <button onClick={onClose} className="text-gray-500 hover:text-gray-300 text-lg px-2">&times;</button>
+        </div>
+      </div>
+
+      <div className="flex flex-1 min-h-0">
+        {/* Probe selector */}
+        <div className="w-[220px] flex-shrink-0 border-r border-gray-800 flex flex-col">
+          <div className="p-2 border-b border-gray-800">
+            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search probes..."
+              className="w-full bg-[#12121a] text-xs text-gray-300 px-2 py-1.5 rounded border border-gray-800 focus:outline-none focus:border-indigo-600" />
+          </div>
+          <div className="flex-1 overflow-y-auto">
+            {filtered.map(p => (
+              <label key={p.key} className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] cursor-pointer hover:bg-gray-800/30">
+                <input type="checkbox" checked={selectedProbes.includes(p.key)} onChange={() => toggle(p.key)}
+                  className="accent-indigo-500 w-3 h-3 flex-shrink-0" />
+                <span className="text-gray-600 flex-shrink-0">{p.setName}:</span>
+                <span className={`truncate ${selectedProbes.includes(p.key) ? 'text-gray-200' : 'text-gray-500'}`}>{p.label}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+
+        {/* Chart */}
+        <div className="flex-1 p-4 min-w-0">
+          {selectedProbes.length === 0 ? (
+            <div className="flex items-center justify-center h-full text-gray-600 text-sm">
+              Select probes from the left panel to see their trajectories
+            </div>
+          ) : (
+            <div className="h-full relative">
+              <canvas ref={canvasRef} />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Probe Panel ────────────────────────────────────────────────────────────
+function ProbePanel({probeLabels, activeIdx, onSelect, messages, sel, onColorScaleChange, colorScaleOverride,
+  probeSets, activeProbeSet, onProbeSetChange, tooltipSets, onTooltipSetsChange,
+  displayMode, onDisplayModeChange, displayMaWindow, onDisplayMaWindowChange,
+  displayMaWindow2, onDisplayMaWindow2Change}) {
+  const [search, setSearch] = useState('');
+  const [sortMode, setSortMode] = useState('activity');
+
+  // Activity = mean |activation| of active (last non-rolled-back assistant) message
+  const lastAssist = useMemo(() => {
+    for (let i=messages.length-1; i>=0; i--) {
+      if (messages[i].role==='assistant' && !messages[i].rolledBack && messages[i].probeData?.[activeProbeSet]?.length)
+        return messages[i];
+    }
+    return null;
+  }, [messages]);
+
+  const activities = useMemo(() => {
+    if (!lastAssist?.probeData?.[activeProbeSet]?.length) return [];
+    const data = lastAssist.probeData[activeProbeSet];
+    return probeLabels.map((_,pi) => {
+      let sum=0; for (const row of data) sum += Math.abs(row[pi]??0);
+      return sum / data.length;
+    });
+  }, [lastAssist, probeLabels]);
+
+  const maxAct = Math.max(...activities, 0.001);
+
+  const items = useMemo(() => {
+    let list = probeLabels.map((label,i) => ({label, i, act: activities[i]||0}));
+    if (search) { const s=search.toLowerCase(); list = list.filter(p => p.label.includes(s)); }
+    if (sortMode==='activity') list.sort((a,b) => b.act-a.act);
+    else list.sort((a,b) => a.label.localeCompare(b.label));
+    return list;
+  }, [probeLabels, activities, search, sortMode]);
+
+  return (
+    <div className="w-[260px] flex-shrink-0 border-r border-gray-800 flex flex-col h-full bg-[#0c0c14]">
+      {/* Probe set selector + tooltip toggles */}
+      {Object.keys(probeSets||{}).length > 0 && (
+        <div className="p-2 border-b border-gray-800">
+          <div className="flex items-center gap-1.5 mb-1">
+            <span className="text-[9px] text-gray-600 flex-shrink-0">Color</span>
+            <select value={activeProbeSet} onChange={e => { onProbeSetChange(e.target.value); onSelect(0); }}
+              className="flex-1 bg-[#12121a] text-[11px] text-gray-300 px-1.5 py-1 rounded border border-gray-800 focus:outline-none focus:border-indigo-600 min-w-0">
+              {Object.keys(probeSets).map(name => (
+                <option key={name} value={name}>{name} ({probeSets[name].labels.length})</option>
+              ))}
+            </select>
+          </div>
+          {Object.keys(probeSets).length > 1 && (
+            <div className="flex flex-wrap gap-x-2 gap-y-0.5">
+              {Object.keys(probeSets).map(name => (
+                <label key={name} className="flex items-center gap-1 text-[10px] text-gray-500 cursor-pointer">
+                  <input type="checkbox"
+                    checked={tooltipSets.includes(name)}
+                    onChange={e => {
+                      if (e.target.checked) onTooltipSetsChange([...tooltipSets, name]);
+                      else onTooltipSetsChange(tooltipSets.filter(n => n !== name));
+                    }}
+                    className="accent-indigo-500 w-3 h-3" />
+                  {name}
+                </label>
+              ))}
+              <span className="text-[9px] text-gray-700">tooltip</span>
+            </div>
+          )}
+        </div>
+      )}
+      {/* Search */}
+      <div className="p-2 border-b border-gray-800">
+        <input value={search} onChange={e=>setSearch(e.target.value)}
+          placeholder="Search probes..."
+          className="w-full bg-[#12121a] text-xs text-gray-300 px-2 py-1.5 rounded border border-gray-800 focus:outline-none focus:border-indigo-600" />
+      </div>
+      {/* Sort + Scale */}
+      <div className="px-2 py-1.5 border-b border-gray-800 flex items-center gap-1 text-[10px]">
+        <button onClick={()=>setSortMode('activity')}
+          className={`px-2 py-0.5 rounded ${sortMode==='activity'?'bg-indigo-600/30 text-indigo-300':'text-gray-500 hover:text-gray-300'}`}>
+          Activity</button>
+        <button onClick={()=>setSortMode('alpha')}
+          className={`px-2 py-0.5 rounded ${sortMode==='alpha'?'bg-indigo-600/30 text-indigo-300':'text-gray-500 hover:text-gray-300'}`}>
+          A-Z</button>
+        <div className="flex-1" />
+        <span className="text-gray-600">scale</span>
+        <input type="range" min="0" max="20" step="0.5"
+          value={colorScaleOverride} onChange={e=>onColorScaleChange(parseFloat(e.target.value))}
+          className="w-16 h-1 accent-indigo-500" title={colorScaleOverride?`Fixed: ${colorScaleOverride}`:'Auto'} />
+      </div>
+      {/* Display mode */}
+      <div className="px-2 py-1.5 border-b border-gray-800 flex flex-wrap items-center gap-1 text-[10px]">
+        {['raw','ma','hf','macd','kalman','innov'].map(m => {
+          const label = {raw:'Raw', ma:'MA', hf:'HF', macd:'MA\u0394', kalman:'Kalman', innov:'Innov'}[m];
+          return (
+            <button key={m} onClick={()=>onDisplayModeChange(m)}
+              className={`px-1.5 py-0.5 rounded ${displayMode===m?'bg-indigo-600/30 text-indigo-300':'text-gray-500 hover:text-gray-300'}`}>
+              {label}</button>
+          );
+        })}
+        {displayMode !== 'raw' && (
+          <div className="flex items-center gap-1">
+            <input type="range" min="3" max={displayMode === 'kalman' || displayMode === 'innov' ? 100 : 50} step="1" value={displayMaWindow}
+              onChange={e=>onDisplayMaWindowChange(parseInt(e.target.value))}
+              className="w-12 h-1 accent-indigo-500"
+              title={displayMode === 'kalman' || displayMode === 'innov' ? 'Effective smoothing window (→ Q = 4R/w²)' : 'MA window'} />
+            <span className="text-gray-600 w-4 tabular-nums">{displayMaWindow}</span>
+          </div>
+        )}
+        {(displayMode === 'macd' || displayMode === 'kalman') && (
+          <div className="flex items-center gap-1">
+            <input type="range" min="3" max="200" step="1" value={displayMaWindow2}
+              onChange={e=>onDisplayMaWindow2Change(parseInt(e.target.value))}
+              className="w-12 h-1 accent-indigo-500" />
+            <span className="text-gray-600 w-4 tabular-nums">{displayMaWindow2}</span>
+          </div>
+        )}
+      </div>
+      {/* Probe list */}
+      <div className="flex-1 overflow-y-auto">
+        {items.map(p => (
+          <div key={p.i} className={`probe-row ${p.i===activeIdx?'active':''}`}
+            onClick={()=>onSelect(p.i)}>
+            <div className="w-3 h-3 rounded-full border border-gray-700 flex items-center justify-center flex-shrink-0">
+              {p.i===activeIdx && <div className="w-1.5 h-1.5 rounded-full bg-indigo-400" />}
+            </div>
+            <span className="flex-1 truncate">{p.label}</span>
+            <div className="w-16 h-1 bg-gray-800 rounded overflow-hidden flex-shrink-0">
+              <div className="h-full bg-indigo-500/50 rounded" style={{width:`${(p.act/maxAct)*100}%`}} />
+            </div>
+          </div>
+        ))}
+        {items.length===0 && <div className="p-3 text-xs text-gray-600">No matches</div>}
+      </div>
+      {/* Selection info */}
+      <SelectionInfo sel={sel} messages={messages} probeLabels={probeLabels} onSelectProbe={onSelect} activeProbeSet={activeProbeSet} />
+    </div>
+  );
+}
+
+// ── Assistant Message (tokenized) ──────────────────────────────────────────
+const AssistantMessage = React.memo(function AssistantMessage({
+  msg, msgIdx, activeProbeIndex, colorScale, colorScaleOverride,
+  selectedRange, onHover, onSelectionChange, isStreaming, activeProbeSet,
+  displayMode, displayMaWindow, displayMaWindow2
+}) {
+  const [dragStart, setDragStart] = useState(null);
+  const tokens = msg.tokens || [];
+  const rawProbeData = msg.probeData?.[activeProbeSet] || [];
+
+  // Compute display values based on mode
+  const probeData = useMemo(() => {
+    if (!rawProbeData.length || !displayMode || displayMode === 'raw') return rawProbeData;
+    const n = rawProbeData.length;
+    const pi = activeProbeIndex;
+
+    function computeMA(w) {
+      const out = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const lo = Math.max(0, i - Math.floor(w / 2));
+        const hi = Math.min(n, lo + w);
+        let sum = 0, cnt = 0;
+        for (let j = lo; j < hi; j++) {
+          const v = rawProbeData[j]?.[pi];
+          if (v != null) { sum += v; cnt++; }
+        }
+        out[i] = cnt > 0 ? sum / cnt : 0;
+      }
+      return out;
+    }
+
+    // Kalman smoother (RTS): random walk + noise model
+    // x_t = x_{t-1} + w_t (w_t ~ N(0,Q)), y_t = x_t + v_t (v_t ~ N(0,R))
+    // effectiveWindow param maps to Q: Q = 4*R / window^2
+    function kalmanSmooth(window) {
+      // Extract observations
+      const obs = new Array(n);
+      for (let i = 0; i < n; i++) obs[i] = rawProbeData[i]?.[pi] ?? null;
+
+      // Estimate R from MAD of first differences
+      const diffs = [];
+      for (let i = 1; i < n; i++) {
+        if (obs[i] != null && obs[i-1] != null) diffs.push(Math.abs(obs[i] - obs[i-1]));
+      }
+      diffs.sort((a, b) => a - b);
+      const mad = diffs[Math.floor(diffs.length / 2)] || 1;
+      const R = (mad / 0.6745) ** 2; // MAD → variance
+      const Q = 4 * R / (window * window);
+
+      // Forward pass (Kalman filter)
+      const xf = new Array(n), Pf = new Array(n);
+      xf[0] = obs[0] ?? 0;
+      Pf[0] = R;
+      const innovations = new Array(n);
+      innovations[0] = 0;
+
+      for (let t = 1; t < n; t++) {
+        const xp = xf[t-1];          // predicted state
+        const Pp = Pf[t-1] + Q;      // predicted variance
+        if (obs[t] != null) {
+          const K = Pp / (Pp + R);    // Kalman gain
+          innovations[t] = obs[t] - xp;
+          xf[t] = xp + K * innovations[t];
+          Pf[t] = (1 - K) * Pp;
+        } else {
+          innovations[t] = 0;
+          xf[t] = xp;
+          Pf[t] = Pp;
+        }
+      }
+
+      // Backward pass (Rauch-Tung-Striebel smoother)
+      const xs = new Array(n);
+      xs[n-1] = xf[n-1];
+      for (let t = n - 2; t >= 0; t--) {
+        const Pp = Pf[t] + Q;        // P_{t+1|t}
+        const L = Pf[t] / Pp;        // smoother gain
+        xs[t] = xf[t] + L * (xs[t+1] - xf[t]);
+      }
+
+      return {smoothed: xs, innovations};
+    }
+
+    const result = new Array(n);
+
+    if (displayMode === 'ma') {
+      const ma1 = computeMA(displayMaWindow || 10);
+      for (let i = 0; i < n; i++) {
+        result[i] = rawProbeData[i] ? [...rawProbeData[i]] : [];
+        result[i][pi] = ma1[i];
+      }
+    } else if (displayMode === 'hf') {
+      const ma1 = computeMA(displayMaWindow || 10);
+      for (let i = 0; i < n; i++) {
+        result[i] = rawProbeData[i] ? [...rawProbeData[i]] : [];
+        result[i][pi] = (rawProbeData[i]?.[pi] ?? 0) - ma1[i];
+      }
+    } else if (displayMode === 'macd') {
+      const ma1 = computeMA(displayMaWindow || 10);
+      const ma2 = computeMA(displayMaWindow2 || 40);
+      for (let i = 0; i < n; i++) {
+        result[i] = rawProbeData[i] ? [...rawProbeData[i]] : [];
+        result[i][pi] = ma1[i] - ma2[i];
+      }
+    } else if (displayMode === 'kalman') {
+      // Kalman bandpass: fast smoother − slow smoother
+      const fast = kalmanSmooth(displayMaWindow || 20);
+      const slow = kalmanSmooth(displayMaWindow2 || 80);
+      for (let i = 0; i < n; i++) {
+        result[i] = rawProbeData[i] ? [...rawProbeData[i]] : [];
+        result[i][pi] = fast.smoothed[i] - slow.smoothed[i];
+      }
+    } else if (displayMode === 'innov') {
+      const {innovations} = kalmanSmooth(displayMaWindow || 20);
+      for (let i = 0; i < n; i++) {
+        result[i] = rawProbeData[i] ? [...rawProbeData[i]] : [];
+        result[i][pi] = innovations[i];
+      }
+    }
+    return result;
+  }, [rawProbeData, displayMode, displayMaWindow, displayMaWindow2, activeProbeIndex]);
+
+  const scale = colorScaleOverride || colorScale || autoScale(probeData, activeProbeIndex);
+
+  function handleMouseDown(tokenIdx) { setDragStart(tokenIdx); }
+  function handleMouseUp(tokenIdx) {
+    if (dragStart !== null) {
+      const s = Math.min(dragStart, tokenIdx), e = Math.max(dragStart, tokenIdx);
+      if (s !== e) onSelectionChange({msgIdx, start:s, end:e});
+      setDragStart(null);
+    }
+  }
+
+  if (!tokens.length && isStreaming) {
+    return (
+      <div className="leading-relaxed text-sm" style={{whiteSpace:'pre-wrap'}}>
+        {msg.content}<span className="typing-cursor text-lg">|</span>
+      </div>
+    );
+  }
+
+  // Fallback: no token data (e.g. loaded from storage), show plain text
+  if (!tokens.length && msg.content) {
+    return <div className="leading-relaxed text-sm" style={{whiteSpace:'pre-wrap'}}>{msg.content}</div>;
+  }
+
+  return (
+    <div className="leading-relaxed text-sm" style={{whiteSpace:'pre-wrap'}}>
+      {tokens.map((tok, ti) => {
+        const val = probeData[ti]?.[activeProbeIndex] ?? 0;
+        const bg = probeColor(val, scale);
+        const isSel = selectedRange?.msgIdx===msgIdx && ti>=selectedRange.start && ti<=selectedRange.end;
+        return (
+          <span key={ti}
+            data-token-idx={ti}
+            className={`token-span ${isSel?'token-selected':''}`}
+            style={{backgroundColor: bg}}
+            onMouseEnter={e => onHover({msgIdx, tokenIdx:ti, x:e.clientX, y:e.clientY})}
+            onMouseLeave={() => onHover(null)}
+            onMouseDown={e => { e.preventDefault(); handleMouseDown(ti); }}
+            onMouseUp={() => handleMouseUp(ti)}>
+            {tok}
+          </span>
+        );
+      })}
+      {isStreaming && <span className="typing-cursor text-lg">|</span>}
+    </div>
+  );
+});
+
+// ── Steering Row (single intervention) ─────────────────────────────────────
+function SteeringRow({intv, probeLabels, config, onChange, onRemove, compact, probeSets}) {
+  const set = (k,v) => onChange({...intv, [k]:v});
+  const SUPPORTED_TYPES = ['none', 'steer', 'floor', 'ceil'];
+  const types = SUPPORTED_TYPES.filter(t => t === 'none' || (config?.intervention_types || ['steer','floor','ceil']).includes(t));
+  const sz = compact ? 'text-[10px]' : 'text-xs';
+  // Show labels for the probe selected in THIS row, not the sidebar's active probe set
+  const rowLabels = (intv.probe && probeSets?.[intv.probe]?.labels) || probeLabels;
+
+  return (
+    <div className={`${compact?'':'p-2 bg-[#08080d] rounded-lg border border-gray-800/50'} mb-1.5`}>
+      <div className="flex items-center gap-1 mb-1">
+        <select value={intv.type} onChange={e=>set('type',e.target.value)}
+          className={`bg-gray-900 text-gray-300 px-1.5 py-0.5 rounded border border-gray-800 ${sz} focus:outline-none`}>
+          {types.map(t => <option key={t} value={t}>{t}</option>)}
+        </select>
+        {intv.type !== 'none' && (
+          <>
+            <select value={intv.probe||''} onChange={e=>onChange({...intv, probe:e.target.value, probe_index:0})}
+              className={`bg-gray-900 text-gray-300 px-1.5 py-0.5 rounded border border-gray-800 ${sz} focus:outline-none max-w-[90px]`}>
+              <option value="">probe</option>
+              {(config?.probes||[]).map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+            </select>
+            <select value={intv.probe_index??0} onChange={e=>set('probe_index',parseInt(e.target.value))}
+              className={`bg-gray-900 text-gray-300 px-1.5 py-0.5 rounded border border-gray-800 ${sz} focus:outline-none flex-1 min-w-0`}>
+              {rowLabels.map((l,i) => <option key={i} value={i}>{l}</option>)}
+            </select>
+          </>
+        )}
+        {onRemove && (
+          <button onClick={onRemove} className="text-gray-600 hover:text-rose-400 px-1">&times;</button>
+        )}
+      </div>
+      {intv.type !== 'none' && (
+        <div className="flex items-center gap-2">
+          <div className="flex-1">
+            <ExpSlider value={intv.strength} maxAbs={100} onChange={v=>set('strength',v)} />
+          </div>
+          <label className={`flex items-center gap-1 text-gray-500 cursor-pointer ${sz} flex-shrink-0`}>
+            <input type="checkbox" checked={!!intv.renorm}
+              onChange={e=>set('renorm',e.target.checked)}
+              className="accent-indigo-500" />
+            rn
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Steering List (multiple interventions) ─────────────────────────────────
+const EMPTY_INTV = {type:'none', probe:null, probe_index:0, strength:0, renorm:false};
+
+function SteeringList({interventions, probeLabels, config, onChange, label, compact, onClose, probeSets}) {
+  const list = interventions?.length ? interventions : [EMPTY_INTV];
+
+  function updateAt(idx, intv) {
+    const next = [...list];
+    next[idx] = intv;
+    onChange(next);
+  }
+  function removeAt(idx) {
+    const next = list.filter((_,i) => i !== idx);
+    onChange(next.length ? next : [EMPTY_INTV]);
+  }
+  function add() {
+    onChange([...list, {...EMPTY_INTV, type:'steer', probe:config?.probes?.[0]?.name||null}]);
+  }
+
+  return (
+    <div className={compact ? 'mt-2 p-2 bg-[#0a0a0f] border border-gray-800 rounded-lg text-[11px]' : ''}>
+      {(label || onClose) && (
+        <div className="flex items-center justify-between mb-1.5">
+          {label && <span className="text-gray-400 font-bold text-[11px]">{label}</span>}
+          {onClose && <button onClick={onClose} className="text-gray-600 hover:text-gray-400">&times;</button>}
+        </div>
+      )}
+      {list.map((intv, i) => (
+        <SteeringRow key={i} intv={intv} probeLabels={probeLabels} config={config}
+          onChange={v => updateAt(i, v)}
+          onRemove={list.length > 1 ? () => removeAt(i) : null}
+          compact={compact} probeSets={probeSets} />
+      ))}
+      <button onClick={add}
+        className="text-[10px] text-indigo-400/70 hover:text-indigo-300 mt-0.5">
+        + add steering
+      </button>
+    </div>
+  );
+}
+
+// ── Message Actions ────────────────────────────────────────────────────────
+function MsgActions({msg, msgId, isLast, isStreaming, onRollback, onRestore, onRegenerate, onBranch, onDelete,
+  onEditSteering, probeLabels, config, probeSets}) {
+  const [editingSteering, setEditingSteering] = useState(false);
+  if (isStreaming) return null;
+  const isUser = msg.role === 'user';
+
+  if (msg.rolledBack) {
+    return (
+      <div className="flex gap-2 mt-1 text-[10px]">
+        <button onClick={()=>onRestore(msgId)} className="text-amber-500/70 hover:text-amber-400">restore</button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-1">
+      <div className="flex gap-2 text-[10px]">
+        {!isUser && (
+          <>
+            <button onClick={()=>onRollback(msgId)} className="text-gray-500 hover:text-gray-300">undo</button>
+            <button onClick={()=>onRegenerate(msgId)} className="text-gray-500 hover:text-gray-300">regen</button>
+            <button onClick={()=>onBranch(msgId)} className="text-gray-500 hover:text-gray-300">branch</button>
+            <button onClick={()=>setEditingSteering(!editingSteering)}
+              className="text-gray-500 hover:text-cyan-400">steer</button>
+          </>
+        )}
+        {isUser && (
+          <button onClick={()=>onBranch(msg.parentId)} className="text-gray-500 hover:text-gray-300">branch</button>
+        )}
+        <button onClick={()=>onDelete(msgId)} className="text-gray-500 hover:text-rose-400">delete</button>
+      </div>
+      {editingSteering && !isUser && (
+        <SteeringList
+          interventions={Array.isArray(msg.intervention) ? msg.intervention : msg.intervention ? [msg.intervention] : null}
+          probeLabels={probeLabels}
+          config={config}
+          onChange={list => onEditSteering(msgId, list)}
+          label="Turn steering"
+          compact={true}
+          onClose={()=>setEditingSteering(false)}
+          probeSets={probeSets} />
+      )}
+    </div>
+  );
+}
+
+// ── Branch Navigation ─────────────────────────────────────────────────────
+function BranchNav({messageMap, msgId, onSwitch}) {
+  const siblings = getSiblingIds(messageMap, msgId);
+  if (siblings.length <= 1) return null;
+  const idx = siblings.indexOf(msgId);
+  return (
+    <span className="inline-flex items-center gap-0.5 text-[10px] text-gray-500">
+      <button onClick={e => { e.stopPropagation(); onSwitch(siblings[idx - 1]); }}
+        disabled={idx === 0}
+        className="hover:text-gray-300 disabled:opacity-30 px-0.5">&lsaquo;</button>
+      <span className="text-gray-600 tabular-nums">{idx + 1}/{siblings.length}</span>
+      <button onClick={e => { e.stopPropagation(); onSwitch(siblings[idx + 1]); }}
+        disabled={idx === siblings.length - 1}
+        className="hover:text-gray-300 disabled:opacity-30 px-0.5">&rsaquo;</button>
+    </span>
+  );
+}
+
+// ── Chat Area ──────────────────────────────────────────────────────────────
+function ChatArea({session, messages: thread, messageMap, activeProbeIndex, colorScaleOverride, selectedRange,
+  onSend, onRollback, onRestore, onRegenerate, onBranch, onBranchSwitch, onDelete, onEditSteering,
+  isStreaming, onHover, onSelectionChange, onStop, probeLabels, config, activeProbeSet, probeSets,
+  displayMode, displayMaWindow, displayMaWindow2}) {
+  const [input, setInput] = useState('');
+  const [showSys, setShowSys] = useState(false);
+  const bottomRef = useRef(null);
+  const msgs = thread || [];
+
+  // Auto-scroll
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({behavior:'smooth'});
+  }, [msgs.length, msgs[msgs.length-1]?.content?.length]);
+
+  function handleSend() {
+    const text = input.trim();
+    if (!text || isStreaming) return;
+    setInput('');
+    onSend(text);
+  }
+
+  return (
+    <div className="flex-1 flex flex-col min-w-0 h-full">
+      {/* System prompt */}
+      <div className="border-b border-gray-800 px-4 py-1.5">
+        <button onClick={()=>setShowSys(!showSys)} className="text-[10px] text-gray-600 hover:text-gray-400">
+          {showSys?'v':'>'} system prompt
+        </button>
+        {showSys && (
+          <textarea value={session?.systemPrompt||''} onChange={e => onSend(null, e.target.value)}
+            placeholder="Optional system prompt..."
+            className="mt-1 w-full bg-[#12121a] text-xs text-gray-300 rounded p-2 border border-gray-800 resize-y focus:outline-none focus:border-indigo-600"
+            rows={2} />
+        )}
+      </div>
+
+      {/* Messages */}
+      <div className="flex-1 overflow-y-auto px-4 py-3">
+        {msgs.length===0 && (
+          <div className="flex items-center justify-center h-full">
+            <div className="text-center">
+              <div className="text-5xl mb-3 opacity-10">&#x27C1;</div>
+              <div className="text-gray-600 text-sm">Send a message to begin</div>
+              <div className="text-gray-700 text-xs mt-1">Token-level emotion probes will appear as you chat</div>
+            </div>
+          </div>
+        )}
+        {msgs.map((msg, i) => {
+          const isUser = msg.role === 'user';
+          const isLastAssistant = !isUser && i === msgs.length-1;
+          const streaming = isStreaming && isLastAssistant;
+
+          return (
+            <div key={msg.id||i} className={`my-2 ${msg.rolledBack?'opacity-30':''}`}>
+              {/* Role label + branch nav */}
+              <div className="text-[10px] text-gray-600 mb-0.5 flex items-center gap-2">
+                <span>{isUser ? 'You' : 'Assistant'}</span>
+                {!isUser && msg.backend && (
+                  <span className="px-1.5 py-0.5 rounded bg-gray-800 text-gray-500 text-[9px]">{msg.backend}</span>
+                )}
+                <BranchNav messageMap={messageMap} msgId={msg.id} onSwitch={onBranchSwitch} />
+                {activeInterventions(msg.intervention).map((intv, j) => (
+                  <span key={j} className="px-1.5 py-0.5 rounded bg-cyan-900/40 text-cyan-400/70 text-[9px]">
+                    {intv.type}:{intv.probe}:{probeSets?.[intv.probe]?.labels?.[intv.probe_index]||intv.probe_index}@{intv.strength}
+                  </span>
+                ))}
+              </div>
+              {/* Content */}
+              <div className={`rounded-lg px-3 py-2 ${isUser?'bg-[#1a1a2e]':'bg-[#0f0f18]'}`}>
+                {isUser && !msg.tokens?.length ? (
+                  <div className="text-sm whitespace-pre-wrap">{msg.content}</div>
+                ) : (
+                  <AssistantMessage
+                    msg={msg} msgIdx={i}
+                    activeProbeIndex={activeProbeIndex}
+                    colorScale={autoScale(msg.probeData?.[activeProbeSet], activeProbeIndex)}
+                    colorScaleOverride={colorScaleOverride||0}
+                    selectedRange={selectedRange}
+                    onHover={onHover}
+                    onSelectionChange={onSelectionChange}
+                    isStreaming={isUser ? false : streaming}
+                    activeProbeSet={activeProbeSet}
+                    displayMode={displayMode}
+                    displayMaWindow={displayMaWindow}
+                    displayMaWindow2={displayMaWindow2} />
+                )}
+              </div>
+              {/* Probe status indicator */}
+              {!isUser && !streaming && msg._probesEmpty && !Object.keys(msg.probeData||{}).length && (
+                <div className="text-[10px] text-amber-500/70 mt-0.5">no probe data (server returned empty — use Re-probe for encode fallback)</div>
+              )}
+              {!streaming && msg.tokens?.length > 0 && Object.keys(msg.probeData||{}).length > 0 && (
+                <div className="text-[10px] text-gray-700 mt-0.5">
+                  {(msg._reprobed || msg._probesEmpty) ? 'reprobed' : 'direct capture'} · {msg.tokens.length} tokens · {Object.keys(msg.probeData).join(', ')}
+                </div>
+              )}
+              {/* Actions */}
+              <MsgActions msg={msg} msgId={msg.id} isLast={isLastAssistant}
+                isStreaming={isStreaming}
+                onRollback={onRollback} onRestore={onRestore}
+                onRegenerate={onRegenerate} onBranch={onBranch} onDelete={onDelete}
+                onEditSteering={onEditSteering} probeLabels={probeLabels} config={config} probeSets={probeSets} />
+            </div>
+          );
+        })}
+        {/* Existing continuations (shown when activeLeaf has children, or at root with existing branches) */}
+        {!isStreaming && (() => {
+          let children;
+          if (msgs.length > 0) {
+            const lastMsg = msgs[msgs.length - 1];
+            children = (messageMap[lastMsg.id]?.childIds || [])
+              .map(id => messageMap[id]).filter(Boolean);
+          } else {
+            // Branched from root — show root-level messages as continuations
+            children = Object.values(messageMap)
+              .filter(m => !m.parentId)
+              .sort((a,b) => (a.timestamp||0) - (b.timestamp||0));
+          }
+          if (!children.length) return null;
+          return (
+            <div className="mx-0 mb-2 p-2.5 border border-dashed border-gray-700/60 rounded-lg bg-[#0a0a12]">
+              <div className="text-[10px] text-gray-500 mb-1.5">
+                {msgs.length === 0 ? 'Existing conversations:' : 'Existing continuations from here:'}
+              </div>
+              {children.map(child => {
+                let depth = 0;
+                let id = child.id;
+                while (id && messageMap[id]) { depth++; id = messageMap[id].childIds?.[messageMap[id].childIds.length-1]; }
+                return (
+                  <button key={child.id} onClick={() => onBranchSwitch(child.id)}
+                    className="block w-full text-left px-2 py-1.5 text-xs text-gray-400 hover:text-gray-200 hover:bg-gray-800/40 rounded truncate">
+                    <span className="text-gray-600 mr-1">{child.role === 'user' ? 'You:' : 'Asst:'}</span>
+                    {child.content?.slice(0, 80) || '(empty)'}
+                    <span className="text-gray-600 ml-1">({depth} msgs)</span>
+                  </button>
+                );
+              })}
+              <div className="text-[10px] text-gray-600 mt-1.5">Type below to start a new branch</div>
+            </div>
+          );
+        })()}
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Input */}
+      <div className="border-t border-gray-800 px-4 py-2">
+        <div className="flex gap-2 items-end">
+          <textarea value={input} onChange={e=>setInput(e.target.value)}
+            onKeyDown={e => { if (e.key==='Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); } }}
+            placeholder="Type a message..."
+            className="flex-1 bg-[#12121a] text-sm text-gray-200 rounded-lg px-3 py-2 border border-gray-800 resize-none focus:outline-none focus:border-indigo-600"
+            rows={2} disabled={isStreaming} />
+          {isStreaming ? (
+            <button onClick={onStop}
+              className="px-4 py-2 bg-rose-700 text-white text-sm rounded-lg hover:bg-rose-600">
+              Stop
+            </button>
+          ) : (
+            <button onClick={handleSend} disabled={!input.trim()}
+              className="px-4 py-2 bg-indigo-600 text-white text-sm rounded-lg hover:bg-indigo-500 disabled:opacity-30 disabled:cursor-not-allowed">
+              Send
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Settings Modal ─────────────────────────────────────────────────────────
+function SettingsModal({show, settings, probeLabels, config, onUpdate, onClose, probeSets, onReset}) {
+  if (!show) return null;
+  const s = settings;
+  const set = (k,v) => onUpdate({...s, [k]:v});
+  const setIntv = (k,v) => onUpdate({...s, intervention:{...s.intervention, [k]:v}});
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="bg-[#12121a] border border-gray-800 rounded-xl p-5 w-[420px] max-h-[80vh] overflow-y-auto shadow-2xl"
+        onClick={e=>e.stopPropagation()}>
+        <div className="flex justify-between items-center mb-4">
+          <h2 className="text-sm font-bold text-gray-200">Settings</h2>
+          <div className="flex items-center gap-2">
+            <button onClick={onReset} className="text-[10px] text-gray-600 hover:text-amber-400">reset to default</button>
+            <button onClick={onClose} className="text-gray-500 hover:text-gray-300 text-lg">&times;</button>
+          </div>
+        </div>
+
+        <h3 className="text-xs font-bold text-gray-400 mb-2">Backends</h3>
+        {(s.backends||[]).map((b, bi) => (
+          <div key={bi} className="flex gap-1.5 mb-1.5 items-center">
+            <input value={b.name} onChange={e => {
+                const bs = [...s.backends]; bs[bi] = {...bs[bi], name:e.target.value}; set('backends', bs);
+              }} placeholder="name"
+              className="w-16 bg-[#0a0a0f] text-xs text-gray-300 px-1.5 py-1 rounded border border-gray-800 focus:outline-none focus:border-indigo-600" />
+            <input value={b.url} onChange={e => {
+                const bs = [...s.backends]; bs[bi] = {...bs[bi], url:e.target.value}; set('backends', bs);
+              }} placeholder="http://..."
+              className="flex-1 bg-[#0a0a0f] text-xs text-gray-300 px-1.5 py-1 rounded border border-gray-800 focus:outline-none focus:border-indigo-600" />
+            <label className="flex items-center gap-0.5 text-[10px] text-gray-500 cursor-pointer" title="Use for chat generation (one at a time)">
+              <input type="radio" name="chat-backend" checked={!!b.chat} onChange={() => {
+                  const bs = s.backends.map((x,i) => ({...x, chat: i===bi}));
+                  set('backends', bs);
+                }} className="accent-indigo-500 w-3 h-3" />
+              chat
+            </label>
+            <label className="flex items-center gap-0.5 text-[10px] text-gray-500 cursor-pointer" title="Fetch probes from this backend">
+              <input type="checkbox" checked={b.probes!==false} onChange={e => {
+                  const bs = [...s.backends]; bs[bi] = {...bs[bi], probes:e.target.checked}; set('backends', bs);
+                }} className="accent-indigo-500 w-3 h-3" />
+              probes
+            </label>
+            {s.backends.length > 1 && (
+              <button onClick={() => { const bs = s.backends.filter((_,i)=>i!==bi); set('backends', bs); }}
+                className="text-gray-600 hover:text-rose-400 text-xs">&times;</button>
+            )}
+          </div>
+        ))}
+        <button onClick={() => set('backends', [...(s.backends||[]), {url:'', name:`node${(s.backends||[]).length+1}`, chat:false, probes:true}])}
+          className="text-[10px] text-indigo-400/70 hover:text-indigo-300 mb-3">
+          + add backend
+        </button>
+
+        <div className="flex gap-4 mb-3">
+          <div className="flex-1">
+            <label className="block text-xs text-gray-500 mb-1">Temperature</label>
+            <input type="number" min="0" max="1.5" step="0.05" value={s.temperature}
+              onChange={e=>set('temperature',parseFloat(e.target.value)||0)}
+              className="w-full bg-[#0a0a0f] text-xs text-gray-300 px-2 py-1.5 rounded border border-gray-800 focus:outline-none focus:border-indigo-600" />
+          </div>
+          <div className="flex-1">
+            <label className="block text-xs text-gray-500 mb-1">Max tokens</label>
+            <input type="number" min="1" max="8192" step="64" value={s.maxTokens}
+              onChange={e=>set('maxTokens',parseInt(e.target.value)||256)}
+              className="w-full bg-[#0a0a0f] text-xs text-gray-300 px-2 py-1.5 rounded border border-gray-800 focus:outline-none focus:border-indigo-600" />
+          </div>
+        </div>
+
+        <hr className="border-gray-800 my-3" />
+        <h3 className="text-xs font-bold text-gray-400 mb-2">Steering (applied to new responses)</h3>
+
+        <SteeringList
+          interventions={s.interventions}
+          probeLabels={probeLabels}
+          config={config}
+          onChange={list => onUpdate({...s, interventions:list})}
+          probeSets={probeSets} />
+      </div>
+    </div>
+  );
+}
+
+// ── Session Selector ───────────────────────────────────────────────────────
+function SessionSelector({sessions, activeId, onSelect, onNew, onDelete, onRename}) {
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [editName, setEditName] = useState('');
+  const active = sessions.find(s=>s.id===activeId);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    function handler(e) { if (ref.current && !ref.current.contains(e.target)) setOpen(false); }
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, []);
+
+  return (
+    <div className="relative" ref={ref}>
+      <button onClick={()=>setOpen(!open)}
+        className="flex items-center gap-1.5 text-xs text-gray-400 hover:text-gray-200 px-2 py-1 rounded bg-[#12121a] border border-gray-800">
+        <span className="max-w-[150px] truncate">{active?.name||'...'}</span>
+        <span className="text-gray-600">{open?'\u25B4':'\u25BE'}</span>
+      </button>
+      {open && (
+        <div className="absolute top-full left-0 mt-1 min-w-[260px] bg-[#12121a] border border-gray-800 rounded-lg shadow-xl z-50 max-h-[400px] overflow-y-auto">
+          <button onClick={()=>{onNew();setOpen(false);}}
+            className="w-full text-left px-3 py-2 text-xs text-indigo-400 hover:bg-indigo-600/10 border-b border-gray-800">
+            + New chat
+          </button>
+          {sessions.map(s => (
+            <div key={s.id}
+              className={`px-3 py-2 border-b border-gray-800/50 hover:bg-gray-800/50 cursor-pointer ${s.id===activeId?'bg-gray-800/30':''}`}
+              onClick={()=>{onSelect(s.id);setOpen(false);}}>
+              {editing===s.id ? (
+                <input value={editName} onChange={e=>setEditName(e.target.value)} autoFocus
+                  onBlur={()=>{onRename(s.id,editName);setEditing(null);}}
+                  onKeyDown={e=>{if(e.key==='Enter'){onRename(s.id,editName);setEditing(null);}}}
+                  onClick={e=>e.stopPropagation()}
+                  className="bg-gray-800 text-xs text-gray-200 px-2 py-0.5 rounded w-full focus:outline-none" />
+              ) : (
+                <>
+                  <div className="text-xs text-gray-300 truncate">{s.name}</div>
+                  <div className="text-[10px] text-gray-600 mt-0.5 flex gap-2">
+                    <span>{Object.keys(s.messageMap||{}).length} msgs</span>
+                    <button onClick={e=>{e.stopPropagation();setEditing(s.id);setEditName(s.name);}}
+                      className="hover:text-gray-400">rename</button>
+                    {sessions.length>1 && (
+                      <button onClick={e=>{e.stopPropagation();onDelete(s.id);}}
+                        className="hover:text-rose-400">delete</button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── App ────────────────────────────────────────────────────────────────────
+function App() {
+  const [config, setConfig] = useState(null);
+  const [backendModels, setBackendModels] = useState({}); // {backendName: modelName}
+  const [probeSets, setProbeSets] = useState({}); // {name: {labels:[], layer:N}}
+  const [activeProbeSet, setActiveProbeSet] = useState(''); // which probe set is selected
+  const probeLabels = probeSets[activeProbeSet]?.labels || [];
+  const [tooltipSets, setTooltipSets] = useState([]); // which probe sets show in tooltip
+  const [sessions, setSessions] = useState(null); // null = loading from IndexedDB
+  const [activeSessionId, setActiveSessionId] = useState(() => load('epc_active', null));
+  const [activeProbeIndex, setActiveProbeIndex] = useState(0);
+  const [colorScaleOverride, setColorScaleOverride] = useState(0);
+  const [displayMode, setDisplayMode] = useState('raw'); // 'raw' | 'ma' | 'hf' | 'macd'
+  const [displayMaWindow, setDisplayMaWindow] = useState(10);
+  const [displayMaWindow2, setDisplayMaWindow2] = useState(40);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [hover, setHover] = useState(null);
+  const [selectedRange, setSelectedRange] = useState(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showChart, setShowChart] = useState(false);
+  // Backend URLs: list of {url, name, chat(bool), probes(bool)}
+  const origin = window.location.origin;
+  const DEFAULT_BACKENDS = [
+    {url: origin + '/api/cogito',  name:'cogito',  chat:true, probes:true},
+    {url: origin + '/api/kimi',    name:'kimi',    chat:false, probes:true},
+  ];
+  const [settings, setSettings] = useState(() => {
+    const saved = load('epc_settings', null);
+    const params = new URLSearchParams(window.location.search);
+    const apiParam = params.get('api')?.replace(/\/+$/, '');
+    // Migrate from single backendUrl to backends list
+    let backends = saved?.backends;
+    if (!backends?.length) {
+      if (apiParam) {
+        backends = [{url: apiParam, name:'primary', chat:true, probes:true}];
+      } else if (saved?.backendUrl) {
+        backends = [{url: saved.backendUrl, name:'primary', chat:true, probes:true}];
+      } else {
+        backends = DEFAULT_BACKENDS;
+      }
+    }
+    return {
+      backends,
+      temperature: saved?.temperature ?? 1.0,
+      maxTokens: saved?.maxTokens ?? 1024,
+      interventions: saved?.interventions || (saved?.intervention ? [saved.intervention] : [{type:'none', probe:null, probe_index:0, strength:0, renorm:false}]),
+    };
+  });
+  // Convenience: primary chat backend
+  const chatBackend = settings.backends.find(b => b.chat) || settings.backends[0];
+  const chatBackendUrl = chatBackend?.url || '';
+  const chatModelName = backendModels[chatBackend?.name] || chatBackend?.name || '';
+  const abortRef = useRef(null);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+
+  // ── Load sessions from IndexedDB on mount (with localStorage migration) ──
+  useEffect(() => {
+    (async () => {
+      try {
+        let rows = await idbGetAll();
+        if (rows.length) {
+          const loaded = rows.map(migrateToTree);
+          setSessions(loaded);
+          if (!activeSessionId || !loaded.find(s => s.id === activeSessionId)) {
+            setActiveSessionId(loaded[0].id);
+          }
+          localStorage.removeItem('epc_sessions');
+          return;
+        }
+        // Migrate from localStorage if IndexedDB is empty
+        const saved = load('epc_sessions', null);
+        if (saved?.length) {
+          const migrated = saved.map(migrateToTree);
+          const serialized = toStorage(migrated, true);
+          await idbPutAll(serialized);
+          setSessions(migrated);
+          if (!activeSessionId || !migrated.find(s => s.id === activeSessionId)) {
+            setActiveSessionId(migrated[0].id);
+          }
+          localStorage.removeItem('epc_sessions');
+          console.log(`[storage] Migrated ${migrated.length} sessions from localStorage to IndexedDB`);
+          return;
+        }
+        // Fresh start
+        const initial = [makeSession('Chat 1')];
+        setSessions(initial);
+        setActiveSessionId(initial[0].id);
+      } catch (err) {
+        console.error('[storage] IndexedDB load failed, falling back to localStorage:', err);
+        const saved = load('epc_sessions', null);
+        const fallback = saved?.length ? saved.map(migrateToTree) : [makeSession('Chat 1')];
+        setSessions(fallback);
+        if (!activeSessionId) setActiveSessionId(fallback[0].id);
+      }
+    })();
+  }, []);
+
+  const activeSession = sessions?.find(s=>s.id===activeSessionId) || sessions?.[0];
+  const activeThread = useMemo(() =>
+    getThread(activeSession?.messageMap, activeSession?.activeLeaf),
+    [activeSession?.messageMap, activeSession?.activeLeaf]
+  );
+
+  const totalTokenCount = useMemo(() => {
+    if (!activeThread?.length) return 0;
+    const assistants = activeThread.filter(m => m.role === 'assistant' && !m.rolledBack);
+    if (!assistants.length) return 0;
+    const last = assistants[assistants.length - 1];
+    if (last.promptTokenIds?.length && last.responseTokenIds?.length)
+      return last.promptTokenIds.length + last.responseTokenIds.length;
+    return activeThread.reduce((sum, m) => sum + (m.tokens?.length || 0), 0);
+  }, [activeThread]);
+
+  // Fetch config from all backends, merge probe sets
+  const backendsKey = settings.backends.map(b => b.url).join('|');
+  useEffect(() => {
+    const mergedSets = {};
+    const mergedConfigs = {};
+    const mergedInterventionTypes = new Set();
+
+    Promise.allSettled(settings.backends.map(async (backend) => {
+      if (!backend.probes && !backend.chat) return;
+      try {
+        const r = await fetch(`${backend.url}/v1/config`);
+        const cfg = await r.json();
+        console.log(`[config:${backend.name}]`, cfg);
+        if (backend.chat) {
+          setConfig(cfg); // primary config for chat-related settings
+          (cfg.intervention_types || []).forEach(t => mergedInterventionTypes.add(t));
+        }
+        mergedConfigs[backend.name] = cfg;
+        if (cfg.model) {
+          setBackendModels(prev => ({...prev, [backend.name]: cfg.model}));
+        }
+        if (cfg.probes?.length) {
+          for (const p of cfg.probes) {
+            if (!p.labels?.length) continue;
+            // Prefix probe name with backend name if conflict, or if multiple backends
+            const key = settings.backends.length > 1 ? `${backend.name}:${p.name}` : p.name;
+            mergedSets[key] = {labels: p.labels, layer: p.layer, backend: backend.url, backendName: backend.name};
+          }
+        }
+      } catch(err) {
+        console.error(`[config:${backend.name}] fetch failed:`, err);
+      }
+    })).then(() => {
+      const names = Object.keys(mergedSets);
+      if (names.length) {
+        console.log(`[config] merged probe sets:`, names.map(k => `${k}(${mergedSets[k].labels.length})`).join(', '));
+        setProbeSets(mergedSets);
+        const multi = names.find(n => mergedSets[n].labels.length > 1);
+        setActiveProbeSet(prev => prev && mergedSets[prev] ? prev : (multi || names[0] || ''));
+        setTooltipSets(prev => prev.length ? prev : names);
+      }
+      // Merge intervention types into config
+      if (mergedInterventionTypes.size) {
+        setConfig(prev => prev ? {...prev, intervention_types: [...mergedInterventionTypes]} : prev);
+      }
+    });
+  }, [backendsKey]);
+
+  // ── Debounced per-session write to IndexedDB ──
+  const idbWriteTimer = useRef(null);
+  const prevSessionsRef = useRef(null);
+
+  useEffect(() => {
+    if (sessions === null) return;
+    const prev = prevSessionsRef.current;
+    prevSessionsRef.current = sessions;
+    if (!prev) return; // first render after load — IDB already has these
+
+    const changed = sessions.filter(s => {
+      const old = prev.find(p => p.id === s.id);
+      return !old || old !== s;
+    });
+    const deleted = prev.filter(p => !sessions.find(s => s.id === p.id));
+    if (!changed.length && !deleted.length) return;
+
+    clearTimeout(idbWriteTimer.current);
+    idbWriteTimer.current = setTimeout(async () => {
+      try {
+        for (const s of changed) await idbPut(toStorage([s], true)[0]);
+        for (const s of deleted) await idbDelete(s.id);
+      } catch (err) {
+        console.error('[storage] IndexedDB write failed:', err);
+      }
+    }, 500);
+
+    return () => clearTimeout(idbWriteTimer.current);
+  }, [sessions]);
+
+  // Flush pending IDB writes on tab close
+  useEffect(() => {
+    function flushOnUnload() {
+      clearTimeout(idbWriteTimer.current);
+      const current = sessionsRef.current;
+      if (!current) return;
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onsuccess = () => {
+        const tx = req.result.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        const serialized = toStorage(current, true);
+        for (const s of serialized) store.put(s);
+      };
+    }
+    window.addEventListener('beforeunload', flushOnUnload);
+    return () => window.removeEventListener('beforeunload', flushOnUnload);
+  }, []);
+
+  useEffect(() => { if (activeSessionId) save('epc_active', activeSessionId); }, [activeSessionId]);
+  useEffect(() => { save('epc_settings', settings); }, [settings]);
+
+  function updateSession(id, fn) {
+    setSessions(prev => prev.map(s => s.id===id ? {...s, ...fn(s)} : s));
+  }
+
+  // ── Stream into a specific assistant message by ID ────────────────
+  async function streamToMessage(sid, assistMsgId, apiMsgs, intervention) {
+    setIsStreaming(true);
+    const abort = new AbortController();
+    abortRef.current = abort;
+
+    try {
+      let fullText = '';
+      let accTokens = [];
+      let accProbes = {};
+      let promptTokenIds = null;
+      let responseTokenIds = null;
+
+      for await (const chunk of streamChat(chatBackendUrl, apiMsgs,
+        {maxTokens:settings.maxTokens, temperature:settings.temperature, intervention}, abort.signal)) {
+
+        const delta = chunk.choices?.[0]?.delta?.content;
+        const tp = chunk.token_probes;
+        const fr = chunk.choices?.[0]?.finish_reason;
+        if (!delta) console.log('[stream] non-content chunk:', {finish_reason:fr, probe_status:chunk.probe_status, has_tp:!!tp, tp_keys:tp?Object.keys(tp):null});
+
+        if (delta) {
+          fullText += delta;
+          accTokens.push(delta);
+
+          const firstKey = tp && Object.keys(tp)[0];
+          if (firstKey && tp[firstKey] && !Array.isArray(tp[firstKey][0])) {
+            for (const [name, row] of Object.entries(tp)) {
+              if (!accProbes[name]) accProbes[name] = [];
+              accProbes[name].push(row);
+            }
+            const t=[...accTokens], ft=fullText;
+            const pdCopy = {}; for (const k in accProbes) pdCopy[k] = [...accProbes[k]];
+            updateSession(sid, s => ({
+              messageMap: {...s.messageMap, [assistMsgId]: {...s.messageMap[assistMsgId], content:ft, tokens:t, probeData:pdCopy}}
+            }));
+          } else {
+            const ft = fullText;
+            updateSession(sid, s => ({
+              messageMap: {...s.messageMap, [assistMsgId]: {...s.messageMap[assistMsgId], content:ft}}
+            }));
+          }
+        }
+
+        if (tp && typeof tp === 'object' && Object.keys(tp).length === 0 && chunk.probe_status === 'complete') {
+          console.warn('[stream] probe chunk arrived empty');
+          updateSession(sid, s => ({
+            messageMap: {...s.messageMap, [assistMsgId]: {...s.messageMap[assistMsgId], _probesEmpty: true}}
+          }));
+        }
+
+        if (tp && Object.keys(tp).length) {
+          const firstKey = Object.keys(tp)[0];
+          const firstVal = tp[firstKey];
+          const is2D = Array.isArray(firstVal) && firstVal.length > 0 && Array.isArray(firstVal[0]);
+
+          if (is2D) {
+            console.log('[stream] probe data chunk:', Object.keys(tp).map(k => `${k}:${tp[k].length}x${tp[k][0]?.length}`).join(', '));
+            const probeData = {};
+            const chatBackend = settings.backends.find(b => b.chat) || settings.backends[0];
+            const prefix = settings.backends.length > 1 ? `${chatBackend?.name}:` : '';
+            for (const [name, matrix] of Object.entries(tp)) probeData[prefix + name] = matrix;
+            const responseTokens = chunk.response_tokens || [...accTokens];
+            const names = chunk.probe_names || {};
+            console.log('[stream] tokens:', responseTokens.length, 'probe_names:', Object.keys(names));
+
+            if (names && Object.keys(names).length) {
+              setProbeSets(prev => {
+                if (Object.keys(prev).length) return prev;
+                const sets = {};
+                for (const [name, labels] of Object.entries(names)) {
+                  if (labels?.length) sets[prefix + name] = {labels, layer:null, backend:chatBackendUrl};
+                }
+                return Object.keys(sets).length ? sets : prev;
+              });
+              setActiveProbeSet(prev => {
+                if (prev) return prev;
+                const first = Object.keys(names).find(n => names[n]?.length > 1);
+                return prefix + (first || Object.keys(names)[0]) || prev;
+              });
+            }
+
+            const prefixedNames = {};
+            for (const [k, v] of Object.entries(names)) prefixedNames[prefix + k] = v;
+
+            const ft = fullText;
+            updateSession(sid, s => ({
+              messageMap: {...s.messageMap, [assistMsgId]: {
+                ...s.messageMap[assistMsgId], content:ft, tokens:responseTokens,
+                probeData, probeNames:prefixedNames,
+              }}
+            }));
+          } else if (!delta) {
+            console.warn('[stream] unexpected token_probes format:', tp);
+          }
+        }
+
+        // Capture token IDs for reprobe (arrive in the final chunk)
+        if (chunk.prompt_token_ids) promptTokenIds = chunk.prompt_token_ids;
+        if (chunk.response_token_ids) responseTokenIds = chunk.response_token_ids;
+      }
+
+      // ── Auto-reprobe using exact token IDs + spans (user + assistant) ──
+      if (promptTokenIds && responseTokenIds) {
+        try {
+          const chatBackend = settings.backends.find(b => b.chat) || settings.backends[0];
+          const prefix = settings.backends.length > 1 ? `${chatBackend?.name}:` : '';
+          const reprobeProbes = [];
+          let layer = 40;
+          for (const [psName, ps] of Object.entries(probeSets)) {
+            if (ps.backend === chatBackendUrl || ps.backendName === chatBackend?.name) {
+              const rawName = psName.includes(':') ? psName.split(':').slice(1).join(':') : psName;
+              reprobeProbes.push({raw: rawName, full: psName});
+              if (ps.layer) layer = ps.layer;
+            }
+          }
+
+          if (reprobeProbes.length > 0) {
+            const fullIds = [...promptTokenIds, ...responseTokenIds];
+            const nPrompt = promptTokenIds.length;
+
+            // Compute spans for user + assistant turns
+            const session = sessionsRef.current.find(s => s.id === sid);
+            const thread = getThread(session.messageMap, assistMsgId);
+            const prevAssist = [...thread].reverse().find(
+              m => m.id !== assistMsgId && m.role === 'assistant'
+                && !m.rolledBack && m.promptTokenIds?.length
+            );
+            const prevEnd = prevAssist
+              ? prevAssist.promptTokenIds.length + prevAssist.responseTokenIds.length
+              : 0;
+
+            const spans = [];
+            const spanMsgIds = [];
+
+            // User span: [prevAssistEnd, nPrompt) — includes template tokens
+            const userMsgId = session.messageMap[assistMsgId]?.parentId;
+            if (userMsgId && prevEnd < nPrompt) {
+              spans.push([prevEnd, nPrompt, 'user']);
+              spanMsgIds.push(userMsgId);
+            }
+
+            // Assistant span: [nPrompt, end)
+            spans.push([nPrompt, fullIds.length, 'assistant']);
+            spanMsgIds.push(assistMsgId);
+
+            console.log(`[reprobe] Auto-reprobing ${reprobeProbes.map(p=>p.full).join(',')} via token_ids+spans (${spans.length} spans, ${fullIds.length} tokens)`);
+            const reprobeResp = await fetch(`${chatBackendUrl}/v1/encode`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                token_ids: [fullIds],
+                spans: [spans],
+                layers: [layer],
+                project: reprobeProbes.map(p => p.raw),
+                aggregate: 'tokens',
+                max_length: fullIds.length + 16,
+                return_tokens: true,
+              }),
+            });
+
+            if (reprobeResp.ok) {
+              const data = await reprobeResp.json();
+              const results = data.results || [];
+
+              const ft = fullText;
+              updateSession(sid, s => {
+                const map = {...s.messageMap};
+                for (let j = 0; j < spanMsgIds.length; j++) {
+                  const msgId = spanMsgIds[j];
+                  const result = results[j];
+                  if (!msgId || !result) continue;
+
+                  const layerKey = Object.keys(result).find(k => k.startsWith('layer_'));
+                  const layerData = layerKey && result[layerKey];
+                  if (!layerData) continue;
+
+                  const probeData = {};
+                  const probeNameMap = {};
+                  for (const {raw, full} of reprobeProbes) {
+                    const matrix = layerData[raw];
+                    if (Array.isArray(matrix) && matrix.length && Array.isArray(matrix[0])) {
+                      probeData[full] = matrix;
+                    }
+                    probeNameMap[full] = probeSets[full]?.labels || [];
+                  }
+
+                  const tokens = result.tokens || (msgId === assistMsgId ? accTokens : []);
+                  const updates = {probeData, probeNames: probeNameMap, tokens, _reprobed: true};
+                  if (msgId === assistMsgId) {
+                    updates.content = ft;
+                    updates.promptTokenIds = promptTokenIds;
+                    updates.responseTokenIds = responseTokenIds;
+                  }
+                  map[msgId] = {...map[msgId], ...updates};
+                }
+                return {messageMap: map};
+              });
+              console.log(`[reprobe] Done: ${spanMsgIds.length} spans, ${results.length} results`);
+            } else {
+              console.error(`[reprobe] Encode failed: HTTP ${reprobeResp.status}`);
+            }
+          }
+        } catch (reprobeErr) {
+          console.error('[reprobe] Auto-reprobe failed:', reprobeErr);
+        }
+      }
+      // Always persist token IDs on the message (even if auto-reprobe skipped/failed)
+      if (promptTokenIds && responseTokenIds) {
+        updateSession(sid, s => {
+          const msg = s.messageMap[assistMsgId];
+          if (msg && !msg.promptTokenIds) {
+            return { messageMap: {...s.messageMap, [assistMsgId]: {
+              ...msg, promptTokenIds, responseTokenIds
+            }}};
+          }
+          return {};
+        });
+      }
+    } catch(err) {
+      if (err.name !== 'AbortError') {
+        updateSession(sid, s => ({
+          messageMap: {...s.messageMap, [assistMsgId]: {
+            ...s.messageMap[assistMsgId],
+            content: (s.messageMap[assistMsgId]?.content || '') + `\n\n[Error: ${err.message}]`
+          }}
+        }));
+      }
+    } finally {
+      setIsStreaming(false);
+      abortRef.current = null;
+    }
+  }
+
+  // ── Send message ───────────────────────────────────────────────────
+  async function handleSend(text) {
+    if (!text || isStreaming) return;
+    const sid = activeSessionId;
+    const session = sessionsRef.current.find(s => s.id === sid);
+    const currentLeaf = session.activeLeaf;
+    const interventionList = activeInterventions(settings.interventions);
+    const intervention = interventionList.length ? interventionList : null;
+
+    const userMsgId = uid();
+    const assistMsgId = uid();
+
+    updateSession(sid, s => {
+      const map = {...s.messageMap};
+      map[userMsgId] = {
+        id:userMsgId, role:'user', content:text, rolledBack:false,
+        timestamp:Date.now(), parentId:currentLeaf, childIds:[assistMsgId]
+      };
+      map[assistMsgId] = {
+        id:assistMsgId, role:'assistant', content:'', tokens:[], probeData:{}, probeNames:{},
+        rolledBack:false, timestamp:Date.now(), intervention,
+        backend: chatModelName,
+        parentId:userMsgId, childIds:[]
+      };
+      if (currentLeaf && map[currentLeaf]) {
+        map[currentLeaf] = {...map[currentLeaf], childIds:[...(map[currentLeaf].childIds||[]), userMsgId]};
+      }
+      return {
+        messageMap: map,
+        activeLeaf: assistMsgId,
+        name: Object.keys(s.messageMap).length === 0 ? text.slice(0, 50) : s.name,
+      };
+    });
+
+    // Build API messages from the thread before this message
+    const thread = getThread(session.messageMap, currentLeaf);
+    const apiMsgs = [];
+    if (session.systemPrompt) apiMsgs.push({role:'system', content:session.systemPrompt});
+    for (const m of thread) {
+      if (m.rolledBack) continue;
+      const apiMsg = {role:m.role, content:m.content};
+      if (m.role === 'assistant' && m.intervention) {
+        const active = activeInterventions(m.intervention);
+        if (active.length === 1) apiMsg.steering = active[0];
+        else if (active.length > 1) apiMsg.steering = active;
+      }
+      apiMsgs.push(apiMsg);
+    }
+    apiMsgs.push({role:'user', content:text});
+
+    await streamToMessage(sid, assistMsgId, apiMsgs, intervention);
+  }
+
+  function handleStop() {
+    abortRef.current?.abort();
+  }
+
+  // ── Re-probe: re-run probe projections on existing messages ────────
+  const [isReprobing, setIsReprobing] = useState(false);
+
+  async function handleReprobe() {
+    const session = sessionsRef.current.find(s => s.id === activeSessionId);
+    if (!session || isReprobing || isStreaming) return;
+
+    const thread = getThread(session.messageMap, session.activeLeaf);
+    const msgs = thread.filter(m => !m.rolledBack);
+    const assistantMsgs = msgs.filter(m => m.role === 'assistant');
+    if (!assistantMsgs.length) return;
+
+    setIsReprobing(true);
+
+    try {
+      // Group probes by backend
+      const backendProbes = {};
+      for (const [psName, ps] of Object.entries(probeSets)) {
+        const url = ps.backend || chatBackendUrl;
+        if (!backendProbes[url]) backendProbes[url] = {probeNames:[], layer: ps.layer || 40, backendName: ps.backendName || 'primary'};
+        const rawName = psName.includes(':') ? psName.split(':').slice(1).join(':') : psName;
+        backendProbes[url].probeNames.push({raw: rawName, full: psName});
+        if (ps.layer) backendProbes[url].layer = ps.layer;
+      }
+
+      // Check if all assistant messages have stored token IDs for fast path
+      const lastAssist = assistantMsgs[assistantMsgs.length - 1];
+      let useFastPath = assistantMsgs.every(
+        m => m.promptTokenIds?.length && m.responseTokenIds?.length
+      );
+
+      // Consistency check: verify token IDs align with the last message's full sequence
+      if (useFastPath && assistantMsgs.length > 1) {
+        const lastPrompt = lastAssist.promptTokenIds;
+        for (const m of assistantMsgs.slice(0, -1)) {
+          const start = m.promptTokenIds.length;
+          const end = start + m.responseTokenIds.length;
+          if (end > lastPrompt.length) { useFastPath = false; break; }
+          // Spot-check first 5 response tokens
+          const checkLen = Math.min(5, m.responseTokenIds.length);
+          for (let k = 0; k < checkLen; k++) {
+            if (lastPrompt[start + k] !== m.responseTokenIds[k]) { useFastPath = false; break; }
+          }
+          if (!useFastPath) break;
+        }
+      }
+
+      // Build ordered list of all non-system messages for span mapping
+      const threadMsgs = msgs.filter(m => m.role !== 'system');
+
+      if (useFastPath) {
+        // ── FAST PATH: single forward pass with exact token IDs + spans ──
+        const fullIds = [...lastAssist.promptTokenIds, ...lastAssist.responseTokenIds];
+        const spans = [];
+        const spanMsgIds = [];
+        let prevEnd = 0;
+
+        for (const m of threadMsgs) {
+          if (m.role === 'assistant') {
+            // User span: from previous response end to this assistant's prompt end
+            const assistStart = m.promptTokenIds.length;
+            if (prevEnd < assistStart) {
+              spans.push([prevEnd, assistStart, 'user']);
+              // Find the user message preceding this assistant message
+              const msgIdx = msgs.indexOf(m);
+              const userMsg = msgIdx > 0 ? msgs[msgIdx - 1] : null;
+              spanMsgIds.push(userMsg?.role === 'user' ? userMsg.id : null);
+            }
+            // Assistant span
+            const assistEnd = assistStart + m.responseTokenIds.length;
+            spans.push([assistStart, assistEnd, 'assistant']);
+            spanMsgIds.push(m.id);
+            prevEnd = assistEnd;
+          }
+        }
+
+        console.log(`[reprobe:fast] ${fullIds.length} tokens, ${spans.length} spans (${assistantMsgs.length} assistant + ${spans.length - assistantMsgs.length} user)`);
+
+        const allResults = await Promise.allSettled(
+          Object.entries(backendProbes).map(async ([url, {probeNames, layer, backendName}]) => {
+            const rawNames = probeNames.map(p => p.raw);
+            console.log(`[reprobe:fast:${backendName}] ${rawNames.join(',')} at ${url}`);
+            const resp = await fetch(`${url}/v1/encode`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                token_ids: [fullIds],
+                spans: [spans],
+                layers: [layer],
+                project: rawNames,
+                aggregate: 'tokens',
+                return_tokens: true,
+                max_length: fullIds.length + 16,
+              }),
+            });
+            if (!resp.ok) throw new Error(`${backendName}: HTTP ${resp.status}`);
+            const data = await resp.json();
+            return {url, probeNames, backendName, results: data.results || []};
+          })
+        );
+
+        updateSession(activeSessionId, s => {
+          const map = {...s.messageMap};
+          for (let j = 0; j < spanMsgIds.length; j++) {
+            const msgId = spanMsgIds[j];
+            if (!msgId) continue;
+            const msg = map[msgId];
+            if (!msg) continue;
+
+            const mergedProbeData = {...(msg.probeData || {})};
+            let tokens = msg.tokens || [];
+
+            for (const res of allResults) {
+              if (res.status !== 'fulfilled') continue;
+              const {probeNames, results} = res.value;
+              const result = results[j];
+              if (!result) continue;
+              const layerKey = Object.keys(result).find(k => k.startsWith('layer_'));
+              const layerData = layerKey && result[layerKey];
+              if (!layerData) continue;
+
+              for (const {raw, full} of probeNames) {
+                const matrix = layerData[raw];
+                if (Array.isArray(matrix) && matrix.length && Array.isArray(matrix[0])) {
+                  mergedProbeData[full] = matrix;
+                }
+              }
+              if (!tokens.length && result.tokens) tokens = result.tokens;
+            }
+
+            map[msgId] = {...msg, probeData: mergedProbeData, tokens, _reprobed: true};
+          }
+          return {messageMap: map};
+        });
+
+        console.log(`[reprobe:fast] Done: 1 forward pass, ${spanMsgIds.filter(Boolean).length} messages updated`);
+
+      } else {
+        // ── FALLBACK: single forward pass with messages + each_turn ──
+        // Bootstraps token IDs for future fast-path use
+        console.log(`[reprobe:fallback] Using messages + each_turn (${assistantMsgs.filter(m => !m.promptTokenIds).length} messages lack token IDs)`);
+
+        const apiMessages = msgs.map(m => {
+          const apiMsg = {role: m.role, content: m.content};
+          if (m.role === 'assistant') {
+            const active = activeInterventions(m.intervention);
+            if (active.length === 1) apiMsg.steering = active[0];
+            else if (active.length > 1) apiMsg.steering = active;
+          }
+          return apiMsg;
+        });
+
+        const allResults = await Promise.allSettled(
+          Object.entries(backendProbes).map(async ([url, {probeNames, layer, backendName}]) => {
+            const rawNames = probeNames.map(p => p.raw);
+            console.log(`[reprobe:fallback:${backendName}] ${rawNames.join(',')} at ${url}`);
+            const resp = await fetch(`${url}/v1/encode`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                messages: [apiMessages],
+                layers: [layer],
+                project: rawNames,
+                aggregate: 'tokens',
+                mask: 'each_turn',
+                return_tokens: true,
+                max_length: 131072,
+              }),
+            });
+            if (!resp.ok) throw new Error(`${backendName}: HTTP ${resp.status}`);
+            const data = await resp.json();
+            return {url, probeNames, backendName, results: data.results || [],
+                    token_ids: data.token_ids, computed_spans: data.computed_spans};
+          })
+        );
+
+        // Map results back to messages by role order
+        const nonSystemMsgs = msgs.filter(m => m.role !== 'system');
+
+        updateSession(activeSessionId, s => {
+          const map = {...s.messageMap};
+          for (let j = 0; j < nonSystemMsgs.length; j++) {
+            const msg = map[nonSystemMsgs[j].id];
+            if (!msg) continue;
+
+            const mergedProbeData = {...(msg.probeData || {})};
+            let tokens = msg.tokens || [];
+
+            for (const res of allResults) {
+              if (res.status !== 'fulfilled') continue;
+              const {probeNames, results} = res.value;
+              const result = results[j];
+              if (!result) continue;
+              const layerKey = Object.keys(result).find(k => k.startsWith('layer_'));
+              const layerData = layerKey && result[layerKey];
+              if (!layerData) continue;
+
+              for (const {raw, full} of probeNames) {
+                const matrix = layerData[raw];
+                if (Array.isArray(matrix) && matrix.length && Array.isArray(matrix[0])) {
+                  mergedProbeData[full] = matrix;
+                }
+              }
+              if (!tokens.length && result.tokens) tokens = result.tokens;
+            }
+
+            map[nonSystemMsgs[j].id] = {...msg, probeData: mergedProbeData, tokens, _reprobed: true};
+          }
+
+          // Bootstrap token IDs from computed_spans for future fast-path
+          for (const res of allResults) {
+            if (res.status !== 'fulfilled') continue;
+            const {token_ids: retTokenIds, computed_spans: retSpans} = res.value;
+            if (!retTokenIds?.[0] || !retSpans?.[0]) continue;
+            const fullIds = retTokenIds[0];
+            const spans = retSpans[0]; // [[start, end, role], ...]
+            // Match spans to assistant messages and store promptTokenIds/responseTokenIds
+            const assistSpans = spans.filter(s => s[2] === 'assistant');
+            let aIdx = 0;
+            for (const m of assistantMsgs) {
+              if (aIdx >= assistSpans.length) break;
+              const [start, end] = assistSpans[aIdx];
+              const existing = map[m.id];
+              if (existing && !existing.promptTokenIds) {
+                map[m.id] = {...existing,
+                  promptTokenIds: fullIds.slice(0, start),
+                  responseTokenIds: fullIds.slice(start, end),
+                };
+              }
+              aIdx++;
+            }
+            break; // only bootstrap from first successful backend
+          }
+
+          return {messageMap: map};
+        });
+
+        const successCount = allResults.filter(r => r.status === 'fulfilled').length;
+        const failCount = allResults.filter(r => r.status === 'rejected').length;
+        console.log(`[reprobe:fallback] Done: ${successCount} backends OK, ${failCount} failed, ${nonSystemMsgs.length} messages updated`);
+      }
+    } catch (err) {
+      console.error('[reprobe] Failed:', err);
+      alert(`Re-probe failed: ${err.message}`);
+    } finally {
+      setIsReprobing(false);
+    }
+  }
+
+  // ── Message operations ─────────────────────────────────────────────
+  function handleRollback(msgId) {
+    updateSession(activeSessionId, s => {
+      const map = {...s.messageMap};
+      const msg = map[msgId];
+      if (!msg) return {};
+      map[msgId] = {...msg, rolledBack:true};
+      if (msg.parentId && map[msg.parentId]) {
+        map[msg.parentId] = {...map[msg.parentId], rolledBack:true};
+      }
+      return {messageMap: map};
+    });
+  }
+
+  function handleRestore(msgId) {
+    updateSession(activeSessionId, s => {
+      const map = {...s.messageMap};
+      const msg = map[msgId];
+      if (!msg) return {};
+      map[msgId] = {...msg, rolledBack:false};
+      if (msg.parentId && map[msg.parentId]) {
+        map[msg.parentId] = {...map[msg.parentId], rolledBack:false};
+      }
+      return {messageMap: map};
+    });
+  }
+
+  async function handleRegenerate(msgId) {
+    if (isStreaming) return;
+    const sid = activeSessionId;
+    const session = sessionsRef.current.find(s => s.id === sid);
+    const assistMsg = session.messageMap[msgId];
+    if (!assistMsg || assistMsg.role !== 'assistant') return;
+    const userMsg = session.messageMap[assistMsg.parentId];
+    if (!userMsg || userMsg.role !== 'user') return;
+
+    const interventionList = activeInterventions(settings.interventions);
+    const intervention = interventionList.length ? interventionList : null;
+    const newAssistId = uid();
+
+    updateSession(sid, s => {
+      const map = {...s.messageMap};
+      map[newAssistId] = {
+        id:newAssistId, role:'assistant', content:'', tokens:[], probeData:{}, probeNames:{},
+        rolledBack:false, timestamp:Date.now(), intervention,
+        backend: chatModelName,
+        parentId:userMsg.id, childIds:[]
+      };
+      map[userMsg.id] = {...map[userMsg.id], childIds:[...(map[userMsg.id].childIds||[]), newAssistId]};
+      return {messageMap: map, activeLeaf: newAssistId};
+    });
+
+    // Build API messages: thread from root to the user message (exclude the old assistant)
+    const threadToAssist = getThread(session.messageMap, msgId);
+    const apiMsgs = [];
+    if (session.systemPrompt) apiMsgs.push({role:'system', content:session.systemPrompt});
+    for (const m of threadToAssist.slice(0, -1)) { // include up to userMsg, exclude old assistant
+      if (m.rolledBack) continue;
+      const apiMsg = {role:m.role, content:m.content};
+      if (m.role === 'assistant' && m.intervention) {
+        const active = activeInterventions(m.intervention);
+        if (active.length === 1) apiMsg.steering = active[0];
+        else if (active.length > 1) apiMsg.steering = active;
+      }
+      apiMsgs.push(apiMsg);
+    }
+
+    await streamToMessage(sid, newAssistId, apiMsgs, intervention);
+  }
+
+  function handleBranch(msgId) {
+    // msgId can be null (branch from root — rewrite first message)
+    if (msgId) {
+      const session = sessionsRef.current.find(s => s.id === activeSessionId);
+      if (!session?.messageMap[msgId]) return;
+    }
+    updateSession(activeSessionId, () => ({activeLeaf: msgId || null}));
+    setHover(null);
+    setSelectedRange(null);
+  }
+
+  function handleBranchSwitch(siblingMsgId) {
+    const session = sessionsRef.current.find(s => s.id === activeSessionId);
+    if (!session) return;
+    const leafId = getDeepestLeaf(session.messageMap, siblingMsgId);
+    updateSession(activeSessionId, () => ({activeLeaf: leafId}));
+    setHover(null);
+    setSelectedRange(null);
+  }
+
+  function handleEditSteering(msgId, intervention) {
+    updateSession(activeSessionId, s => ({
+      messageMap: {...s.messageMap, [msgId]: {...s.messageMap[msgId], intervention}}
+    }));
+  }
+
+  function handleDelete(msgId) {
+    updateSession(activeSessionId, s => {
+      const map = {...s.messageMap};
+      const msg = map[msgId];
+      if (!msg) return {};
+
+      function collectSubtree(id) {
+        const ids = [id];
+        for (const cid of (map[id]?.childIds || [])) ids.push(...collectSubtree(cid));
+        return ids;
+      }
+
+      let toDelete = collectSubtree(msgId);
+      // If assistant, also delete orphaned parent user message
+      if (msg.role === 'assistant' && msg.parentId && map[msg.parentId]?.role === 'user') {
+        const parent = map[msg.parentId];
+        const remaining = (parent.childIds || []).filter(id => !toDelete.includes(id));
+        if (remaining.length === 0) toDelete.push(msg.parentId);
+      }
+      // If user, the subtree already includes all children
+
+      const parentOfDeleted = msg.parentId;
+      for (const id of toDelete) {
+        const m = map[id];
+        if (m?.parentId && map[m.parentId] && !toDelete.includes(m.parentId)) {
+          map[m.parentId] = {
+            ...map[m.parentId],
+            childIds: (map[m.parentId].childIds || []).filter(cid => !toDelete.includes(cid))
+          };
+        }
+        delete map[id];
+      }
+
+      let newLeaf = s.activeLeaf;
+      if (toDelete.includes(newLeaf)) {
+        const parent = parentOfDeleted && !toDelete.includes(parentOfDeleted) ? parentOfDeleted : null;
+        if (parent && map[parent]?.childIds?.length) {
+          newLeaf = getDeepestLeaf(map, parent);
+        } else {
+          newLeaf = parent;
+        }
+      }
+
+      return {messageMap: map, activeLeaf: newLeaf};
+    });
+  }
+
+  // ── Session operations ─────────────────────────────────────────────
+  function handleNewSession() {
+    const s = makeSession(`Chat ${sessions.length+1}`);
+    setSessions(prev=>[...prev, s]);
+    setActiveSessionId(s.id);
+  }
+  function handleDeleteSession(id) {
+    setSessions(prev => {
+      const next = prev.filter(s=>s.id!==id);
+      if (!next.length) next.push(makeSession('Chat 1'));
+      if (activeSessionId===id) setActiveSessionId(next[0].id);
+      return next;
+    });
+  }
+  function handleRenameSession(id, name) {
+    updateSession(id, () => ({name: name||'Untitled'}));
+  }
+
+  // ── System prompt (special: onSend with null text means system prompt update) ──
+  function handleChatAction(text, systemPrompt) {
+    if (text === null && systemPrompt !== undefined) {
+      updateSession(activeSessionId, () => ({systemPrompt}));
+      return;
+    }
+    if (text) handleSend(text);
+  }
+
+  // ── Render ─────────────────────────────────────────────────────────
+  if (sessions === null) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-[#0a0a0f]">
+        <div className="text-gray-600 text-sm">Loading sessions...</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-screen flex flex-col">
+      {/* Header */}
+      <div className="h-10 flex items-center justify-between px-3 border-b border-gray-800 bg-[#0c0c14] flex-shrink-0">
+        <div className="flex items-center gap-3">
+          <span className="text-indigo-400 text-sm">&#x27C1;</span>
+          <SessionSelector sessions={sessions} activeId={activeSessionId}
+            onSelect={setActiveSessionId} onNew={handleNewSession}
+            onDelete={handleDeleteSession} onRename={handleRenameSession} />
+          {chatModelName && <span className="text-[10px] text-gray-600 font-mono">{chatModelName}</span>}
+          {totalTokenCount > 0 && <span className="text-[10px] text-gray-600 font-mono" title="Total conversation tokens (including template)">{totalTokenCount.toLocaleString()} tok</span>}
+          {!config && <span className="text-[10px] text-rose-500/70 font-mono" title={chatBackendUrl}>no backend</span>}
+
+        </div>
+        <div className="flex items-center gap-2">
+          {activeInterventions(settings.interventions).map((intv, i) => (
+            <span key={i} className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-900/40 text-cyan-400/70">
+              {intv.type}:{intv.probe}:{probeSets?.[intv.probe]?.labels?.[intv.probe_index]||intv.probe_index}@{intv.strength}
+            </span>
+          ))}
+          <button onClick={handleReprobe} disabled={isReprobing || isStreaming}
+            className="text-gray-500 hover:text-indigo-400 text-[11px] px-2 py-1 disabled:opacity-30"
+            title="Re-run probe projections on all messages (useful after adding new probes)">
+            {isReprobing ? 'Probing...' : 'Re-probe'}
+          </button>
+          <button onClick={() => setShowChart(true)}
+            className="text-gray-500 hover:text-indigo-400 text-[11px] px-2 py-1"
+            title="Show probe trajectories across the conversation">
+            Chart
+          </button>
+          <button onClick={() => {
+              const probeLabelsMap = {};
+              for (const [name, ps] of Object.entries(probeSets)) probeLabelsMap[name] = ps.labels;
+              const data = {exported: new Date().toISOString(), settings, probeSets: probeLabelsMap, sessions: [activeSession]};
+              const blob = new Blob([JSON.stringify(data, null, 2)], {type:'application/json'});
+              const a = document.createElement('a');
+              a.href = URL.createObjectURL(blob);
+              a.download = `epc_export_${Date.now()}.json`;
+              a.click();
+              URL.revokeObjectURL(a.href);
+            }}
+            className="text-gray-500 hover:text-gray-300 text-[11px] px-2 py-1">
+            Export
+          </button>
+          <button onClick={() => {
+              const input = document.createElement('input');
+              input.type = 'file';
+              input.accept = '.json';
+              input.onchange = e => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = ev => {
+                  try {
+                    const data = JSON.parse(ev.target.result);
+                    if (data.sessions?.length) {
+                      const imported = data.sessions.map(s => {
+                        const migrated = {...migrateToTree(s), id: uid()};
+                        // Restore probeNames from export header if messages lack them
+                        if (data.probeSets) {
+                          const map = {...migrated.messageMap};
+                          for (const [mid, msg] of Object.entries(map)) {
+                            const pd = msg.probeData;
+                            const pn = msg.probeNames;
+                            if (pd && Object.keys(pd).length && (!pn || !Object.values(pn).some(v => v?.length))) {
+                              const restored = {};
+                              for (const k of Object.keys(pd)) {
+                                restored[k] = data.probeSets[k] || [];
+                              }
+                              map[mid] = {...msg, probeNames: restored};
+                            }
+                          }
+                          migrated.messageMap = map;
+                        }
+                        return migrated;
+                      });
+                      setSessions(prev => [...prev, ...imported]);
+                      console.log(`[import] Added ${data.sessions.length} sessions` + (data.probeSets ? ` (with ${Object.keys(data.probeSets).length} probe label sets)` : ''));
+                    }
+                    if (data.settings) {
+                      setSettings(data.settings);
+                      console.log('[import] Restored settings');
+                    }
+                  } catch(err) {
+                    console.error('[import] Failed:', err);
+                    alert(`Import failed: ${err.message}`);
+                  }
+                };
+                reader.readAsText(file);
+              };
+              input.click();
+            }}
+            className="text-gray-500 hover:text-gray-300 text-[11px] px-2 py-1">
+            Import
+          </button>
+          <button onClick={()=>setShowSettings(true)}
+            className="text-gray-500 hover:text-gray-300 text-sm px-2 py-1">
+            &#x2699; Settings
+          </button>
+        </div>
+      </div>
+
+      {/* Main area */}
+      <div className="flex-1 flex min-h-0">
+        {/* Probe panel */}
+        <ProbePanel
+          probeLabels={probeLabels}
+          activeIdx={activeProbeIndex}
+          onSelect={setActiveProbeIndex}
+          messages={activeThread}
+          sel={selectedRange}
+          colorScaleOverride={colorScaleOverride}
+          onColorScaleChange={setColorScaleOverride}
+          probeSets={probeSets}
+          activeProbeSet={activeProbeSet}
+          onProbeSetChange={setActiveProbeSet}
+          tooltipSets={tooltipSets}
+          onTooltipSetsChange={setTooltipSets}
+          displayMode={displayMode}
+          onDisplayModeChange={setDisplayMode}
+          displayMaWindow={displayMaWindow}
+          onDisplayMaWindowChange={setDisplayMaWindow}
+          displayMaWindow2={displayMaWindow2}
+          onDisplayMaWindow2Change={setDisplayMaWindow2} />
+
+        {/* Chat */}
+        <ChatArea
+          session={activeSession}
+          messages={activeThread}
+          messageMap={activeSession?.messageMap || {}}
+          activeProbeIndex={activeProbeIndex}
+          colorScaleOverride={colorScaleOverride}
+          selectedRange={selectedRange}
+          onSend={handleChatAction}
+          onRollback={handleRollback}
+          onRestore={handleRestore}
+          onRegenerate={handleRegenerate}
+          onBranch={handleBranch}
+          onBranchSwitch={handleBranchSwitch}
+          onDelete={handleDelete}
+          onEditSteering={handleEditSteering}
+          isStreaming={isStreaming}
+          onHover={setHover}
+          onSelectionChange={setSelectedRange}
+          onStop={handleStop}
+          probeLabels={probeLabels}
+          config={config}
+          activeProbeSet={activeProbeSet}
+          probeSets={probeSets}
+          displayMode={displayMode}
+          displayMaWindow={displayMaWindow}
+          displayMaWindow2={displayMaWindow2} />
+      </div>
+
+      {/* Heatmap bar */}
+      <HeatmapBar hover={hover} messages={activeThread}
+        probeLabels={probeLabels} onSelectProbe={setActiveProbeIndex} activeProbeSet={activeProbeSet} />
+
+      {/* Tooltip */}
+      <Tooltip hover={hover} messages={activeThread}
+        probeSets={probeSets} tooltipSets={tooltipSets}
+        activeProbeSet={activeProbeSet} activeProbeIndex={activeProbeIndex} />
+
+      {/* Settings modal */}
+      <SettingsModal show={showSettings} settings={settings}
+        probeLabels={probeLabels} config={config}
+        onUpdate={setSettings} onClose={()=>setShowSettings(false)}
+        probeSets={probeSets}
+        onReset={() => setSettings({
+          backends: DEFAULT_BACKENDS,
+          temperature: 1.0,
+          maxTokens: 1024,
+          interventions: [{type:'none', probe:null, probe_index:0, strength:0, renorm:false}],
+        })} />
+
+      {/* Probe trajectory chart overlay */}
+      <ProbeChart show={showChart} onClose={() => setShowChart(false)}
+        messages={activeThread}
+        probeSets={probeSets}
+        sessionId={activeSessionId} />
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>

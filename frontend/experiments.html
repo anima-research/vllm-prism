@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Experiment Dashboard</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: 'SF Mono','Menlo','Consolas', monospace; background: #0a0a0f; color: #c8c8d0; }
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2a2a3a; border-radius: 3px; }
+@keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:0.3} }
+.pulse-dot { animation: pulse-dot 1.5s ease-in-out infinite; }
+.bar-fill { transition: width 0.5s ease; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {useState, useEffect, useRef, useCallback, useMemo} = React;
+
+// ── Config ────────────────────────────────────────────────────────────────
+
+const SERVERS = [
+  {name: 'Node 2', key: 'trinity', url: '/api/trinity', color: '#a78bfa'},
+  {name: 'Node 1', key: 'kimi',    url: '/api/kimi',    color: '#34d399'},
+];
+
+// Direct mode: if served from the probe server itself (port 8000/8001)
+const DIRECT_MODE = !window.location.pathname.startsWith('/frontend/') ? false :
+  window.location.port === '8000' || window.location.port === '8001';
+if (DIRECT_MODE) {
+  SERVERS.length = 0;
+  SERVERS.push({name: 'Local', key: 'local', url: '', color: '#a78bfa'});
+}
+
+const POLL_INTERVAL = 3000;
+
+// ── API helpers ───────────────────────────────────────────────────────────
+
+async function fetchJSON(url, opts = {}) {
+  try {
+    const r = await fetch(url, opts);
+    if (!r.ok) throw new Error(`${r.status}`);
+    return await r.json();
+  } catch(e) {
+    return null;
+  }
+}
+
+function fmtTime(s) {
+  if (!s && s !== 0) return '-';
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) return `${Math.floor(s/60)}m ${Math.round(s%60)}s`;
+  return `${Math.floor(s/3600)}h ${Math.floor((s%3600)/60)}m`;
+}
+
+function fmtAgo(ts) {
+  if (!ts) return '-';
+  const s = (Date.now()/1000) - ts;
+  if (s < 60) return `${Math.round(s)}s ago`;
+  if (s < 3600) return `${Math.floor(s/60)}m ago`;
+  if (s < 86400) return `${Math.floor(s/3600)}h ago`;
+  return `${Math.floor(s/86400)}d ago`;
+}
+
+function fmtNum(n) {
+  if (n == null) return '-';
+  if (n >= 1e6) return `${(n/1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n/1e3).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+// ── Status badge ──────────────────────────────────────────────────────────
+
+function StatusBadge({status}) {
+  const colors = {
+    completed: 'bg-emerald-900/60 text-emerald-300',
+    generating: 'bg-amber-900/60 text-amber-300',
+    pending: 'bg-gray-800 text-gray-400',
+    failed: 'bg-red-900/60 text-red-300',
+    running: 'bg-blue-900/60 text-blue-300',
+  };
+  return (
+    <span className={`text-[10px] px-1.5 py-0.5 rounded ${colors[status] || 'bg-gray-800 text-gray-400'}`}>
+      {status}
+    </span>
+  );
+}
+
+// ── Progress bar ──────────────────────────────────────────────────────────
+
+function ProgressBar({counts, color}) {
+  const total = Object.values(counts || {}).reduce((a,b) => a+b, 0);
+  if (!total) return null;
+  const completed = counts.completed || 0;
+  const failed = counts.failed || 0;
+  const generating = counts.generating || 0;
+  const pct = Math.round((completed / total) * 100);
+  return (
+    <div className="flex items-center gap-2 min-w-[200px]">
+      <div className="flex-1 h-2 bg-gray-800 rounded-full overflow-hidden">
+        <div className="h-full rounded-full bar-fill flex">
+          <div style={{width: `${(completed/total)*100}%`, background: color || '#34d399'}} />
+          {failed > 0 && <div style={{width: `${(failed/total)*100}%`}} className="bg-red-500" />}
+          {generating > 0 && <div style={{width: `${(generating/total)*100}%`}} className="bg-amber-500/50" />}
+        </div>
+      </div>
+      <span className="text-[10px] text-gray-500 w-10 text-right">{pct}%</span>
+    </div>
+  );
+}
+
+// ── Active queue item ─────────────────────────────────────────────────────
+
+function QueueItem({item}) {
+  return (
+    <div className="flex items-center gap-3 py-1.5 px-3 bg-gray-900/50 rounded text-xs">
+      <span className="pulse-dot text-amber-400">&#9679;</span>
+      <span className="text-gray-400 w-28 truncate">{item.id}</span>
+      <span className="text-gray-500">{item.endpoint}</span>
+      {item.experiment && <span className="text-indigo-400">{item.experiment}</span>}
+      {item.tags && Object.keys(item.tags).length > 0 && (
+        <span className="text-gray-600">
+          {Object.entries(item.tags).map(([k,v]) => `${k}=${v}`).join(' ')}
+        </span>
+      )}
+      <span className="ml-auto text-gray-600">{item.elapsed_s?.toFixed(1)}s</span>
+    </div>
+  );
+}
+
+// ── Server card ───────────────────────────────────────────────────────────
+
+function ServerCard({server, status, onSelectExperiment}) {
+  if (!status) {
+    return (
+      <div className="bg-gray-900/40 border border-gray-800/50 rounded-lg p-4">
+        <div className="flex items-center gap-2 mb-2">
+          <span className="w-2 h-2 rounded-full bg-red-500" />
+          <span className="text-sm font-medium" style={{color: server.color}}>{server.name}</span>
+          <span className="text-[10px] text-gray-600">offline</span>
+        </div>
+      </div>
+    );
+  }
+
+  const queue = status.queue || {};
+  const active = queue.active || [];
+  const running = status.experiments?.running || [];
+
+  return (
+    <div className="bg-gray-900/40 border border-gray-800/50 rounded-lg p-4">
+      {/* Header */}
+      <div className="flex items-center gap-2 mb-3">
+        <span className="w-2 h-2 rounded-full bg-emerald-500" />
+        <span className="text-sm font-medium" style={{color: server.color}}>{server.name}</span>
+        <span className="text-[10px] text-gray-500">{status.model}</span>
+        <span className="text-[10px] text-gray-600">{status.steering_mode}</span>
+        <span className="ml-auto text-[10px] text-gray-600">up {fmtTime(queue.uptime_s)}</span>
+      </div>
+
+      {/* Stats row */}
+      <div className="flex gap-4 mb-3 text-[11px]">
+        <div>
+          <span className="text-gray-500">Active</span>
+          <span className="ml-1 text-amber-300 font-medium">{queue.n_active || 0}</span>
+        </div>
+        <div>
+          <span className="text-gray-500">Completed</span>
+          <span className="ml-1 text-emerald-300">{fmtNum(queue.total_completed)}</span>
+        </div>
+        <div>
+          <span className="text-gray-500">Tokens</span>
+          <span className="ml-1 text-gray-300">{fmtNum(queue.total_tokens)}</span>
+        </div>
+      </div>
+
+      {/* Active queue */}
+      {active.length > 0 && (
+        <div className="mb-3 space-y-1">
+          <div className="text-[10px] text-gray-600 uppercase tracking-wider mb-1">Active Queue</div>
+          {active.map(item => <QueueItem key={item.id} item={item} />)}
+        </div>
+      )}
+
+      {/* Running experiments */}
+      {running.length > 0 && (
+        <div className="space-y-2">
+          <div className="text-[10px] text-gray-600 uppercase tracking-wider">Experiments</div>
+          {running.map(exp => {
+            const counts = {...exp};
+            delete counts.id; delete counts.description;
+            const total = Object.values(counts).filter(v => typeof v === 'number').reduce((a,b) => a+b, 0);
+            return (
+              <div key={exp.id} className="bg-gray-800/40 rounded p-2 cursor-pointer hover:bg-gray-800/60 transition"
+                   onClick={() => onSelectExperiment(server, exp.id)}>
+                <div className="flex items-center gap-2 text-xs mb-1">
+                  <span className="text-indigo-400 font-medium">{exp.id}</span>
+                  {exp.description && <span className="text-gray-600 truncate">{exp.description}</span>}
+                </div>
+                <div className="flex items-center gap-3 text-[10px]">
+                  <span className="text-emerald-400">{exp.completed || 0} done</span>
+                  {exp.generating > 0 && <span className="text-amber-400">{exp.generating} gen</span>}
+                  {exp.failed > 0 && <span className="text-red-400">{exp.failed} fail</span>}
+                  <ProgressBar counts={{completed: exp.completed, failed: exp.failed, generating: exp.generating}} color={server.color} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Recent requests table ─────────────────────────────────────────────────
+
+function RecentTable({requests, server, serverName}) {
+  if (!requests?.length) return null;
+  return (
+    <div>
+      <div className="text-[10px] text-gray-600 uppercase tracking-wider mb-2">
+        Recent — {serverName}
+      </div>
+      <div className="space-y-0.5">
+        {requests.map(r => (
+          <RequestRow key={r.id} r={r} server={server} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Experiment detail panel ───────────────────────────────────────────────
+
+function ExperimentDetail({server, experimentId, onClose}) {
+  const [exp, setExp] = useState(null);
+  const [requests, setRequests] = useState([]);
+  const [page, setPage] = useState(0);
+  const LIMIT = 50;
+
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      const [e, r] = await Promise.all([
+        fetchJSON(`${server.url}/v1/experiments/${experimentId}`),
+        fetchJSON(`${server.url}/v1/experiments/${experimentId}/requests?limit=${LIMIT}&offset=${page * LIMIT}`),
+      ]);
+      if (!active) return;
+      if (e) setExp(e);
+      if (r) setRequests(r.requests || []);
+    }
+    load();
+    const iv = setInterval(load, POLL_INTERVAL);
+    return () => { active = false; clearInterval(iv); };
+  }, [server.url, experimentId, page]);
+
+  if (!exp) return <div className="text-gray-600 text-sm p-4">Loading...</div>;
+
+  const counts = exp.counts || {};
+  const total = exp.total_requests || 0;
+  const completed = counts.completed || 0;
+
+  return (
+    <div className="bg-gray-900/60 border border-gray-800/50 rounded-lg overflow-hidden">
+      {/* Header */}
+      <div className="p-4 border-b border-gray-800/50">
+        <div className="flex items-center gap-3 mb-2">
+          <button onClick={onClose} className="text-gray-500 hover:text-gray-300 text-sm">&larr;</button>
+          <span className="text-sm font-medium" style={{color: server.color}}>{server.name}</span>
+          <span className="text-sm text-indigo-400 font-medium">{exp.id}</span>
+          <StatusBadge status={exp.status} />
+          <span className="ml-auto text-[10px] text-gray-600">{fmtAgo(exp.created_at)}</span>
+        </div>
+        {exp.description && <div className="text-xs text-gray-500 mb-2">{exp.description}</div>}
+
+        {/* Stats */}
+        <div className="flex items-center gap-4 text-[11px]">
+          <span className="text-emerald-400">{fmtNum(completed)} completed</span>
+          {counts.generating > 0 && <span className="text-amber-400">{counts.generating} generating</span>}
+          {counts.failed > 0 && <span className="text-red-400">{counts.failed} failed</span>}
+          <span className="text-gray-500">/ {fmtNum(total)} total</span>
+          {exp.total_tokens > 0 && <span className="text-gray-600">{fmtNum(exp.total_tokens)} tokens</span>}
+          {exp.avg_tokens_per_sec && <span className="text-gray-600">{exp.avg_tokens_per_sec.toFixed(0)} tok/s avg</span>}
+          {exp.elapsed_s > 0 && <span className="text-gray-600">{fmtTime(exp.elapsed_s)}</span>}
+          {exp.estimated_remaining_s && <span className="text-gray-500">~{fmtTime(exp.estimated_remaining_s)} left</span>}
+        </div>
+        <div className="mt-2">
+          <ProgressBar counts={counts} color={server.color} />
+        </div>
+
+        {/* Config */}
+        {exp.config && (
+          <details className="mt-2">
+            <summary className="text-[10px] text-gray-600 cursor-pointer hover:text-gray-400">Config</summary>
+            <pre className="text-[10px] text-gray-500 mt-1 p-2 bg-gray-900 rounded overflow-auto max-h-32">
+              {JSON.stringify(exp.config, null, 2)}
+            </pre>
+          </details>
+        )}
+      </div>
+
+      {/* Requests list */}
+      <div className="p-4">
+        <div className="text-[10px] text-gray-600 uppercase tracking-wider mb-2">
+          Requests (page {page + 1})
+        </div>
+        <div className="space-y-0.5 max-h-[60vh] overflow-y-auto">
+          {requests.map(r => (
+            <RequestRow key={r.id} r={r} server={server} />
+          ))}
+        </div>
+        {/* Pagination */}
+        <div className="flex items-center gap-2 mt-3 text-[11px]">
+          <button onClick={() => setPage(Math.max(0, page-1))} disabled={page === 0}
+                  className="px-2 py-0.5 bg-gray-800 rounded text-gray-400 disabled:opacity-30 hover:bg-gray-700">
+            Prev
+          </button>
+          <button onClick={() => setPage(page+1)} disabled={requests.length < LIMIT}
+                  className="px-2 py-0.5 bg-gray-800 rounded text-gray-400 disabled:opacity-30 hover:bg-gray-700">
+            Next
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Request row ───────────────────────────────────────────────────────────
+
+function RequestRow({r, server}) {
+  const [expanded, setExpanded] = useState(false);
+  const [detail, setDetail] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  async function toggleExpand() {
+    if (!expanded && !detail && server) {
+      setExpanded(true);
+      setLoading(true);
+      try {
+        const res = await fetch(`${server.url}/v1/requests/${r.id}`);
+        if (res.ok) setDetail(await res.json());
+      } catch(e) { /* silent */ }
+      setLoading(false);
+    } else {
+      setExpanded(!expanded);
+    }
+  }
+
+  const d = detail || r;
+
+  return (
+    <div>
+      <div className="flex items-center gap-2 py-1 px-2 rounded text-[11px] hover:bg-gray-800/30 cursor-pointer"
+           onClick={toggleExpand}>
+        <span className="text-gray-700">{expanded ? '\u25BC' : '\u25B6'}</span>
+        <StatusBadge status={r.status} />
+        <span className="text-gray-500 font-mono w-32 truncate">{r.id}</span>
+        <span className="text-gray-600">{r.endpoint}</span>
+        {r.tags && typeof r.tags === 'object' && Object.keys(r.tags).length > 0 && (
+          <span className="text-gray-600 truncate max-w-[200px]">
+            {Object.entries(r.tags).filter(([k]) => k !== 'n_items' && k !== 'aggregate')
+              .map(([k,v]) => `${k}=${v}`).join(' ')}
+          </span>
+        )}
+        <span className="ml-auto text-gray-600">
+          {r.n_response_tokens != null && `${r.n_response_tokens} tok`}
+        </span>
+        {r.tokens_per_sec != null && <span className="text-gray-600">{r.tokens_per_sec.toFixed(0)} t/s</span>}
+        <span className="text-gray-700 w-16 text-right">{fmtAgo(r.created_at)}</span>
+      </div>
+      {expanded && (
+        <div className="ml-6 mb-2 p-2 bg-gray-900/60 rounded text-[10px] space-y-1">
+          {loading && <div className="text-gray-600 animate-pulse">Loading...</div>}
+          {d.response_text && (
+            <div>
+              <span className="text-gray-600">Response: </span>
+              <span className="text-gray-400">{d.response_text.length > 300 ? d.response_text.slice(0,300) + '...' : d.response_text}</span>
+            </div>
+          )}
+          {d.intervention && (
+            <div>
+              <span className="text-gray-600">Intervention: </span>
+              <span className="text-indigo-400">{JSON.stringify(d.intervention)}</span>
+            </div>
+          )}
+          {d.messages && (
+            <details>
+              <summary className="text-gray-600 cursor-pointer hover:text-gray-400">Messages ({Array.isArray(d.messages) ? d.messages.length : '?'})</summary>
+              <pre className="text-gray-500 mt-1 overflow-auto max-h-48 whitespace-pre-wrap">{JSON.stringify(d.messages, null, 2)}</pre>
+            </details>
+          )}
+          <div className="flex gap-4 text-gray-600">
+            {(d.n_prompt_tokens || r.n_prompt_tokens) != null && <span>prompt: {d.n_prompt_tokens || r.n_prompt_tokens} tok</span>}
+            {(d.n_response_tokens || r.n_response_tokens) != null && <span>response: {d.n_response_tokens || r.n_response_tokens} tok</span>}
+            {d.generation_time_ms != null && <span>gen: {(d.generation_time_ms/1000).toFixed(1)}s</span>}
+          </div>
+          {d.error && <div className="text-red-400">Error: {d.error}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── All experiments list ──────────────────────────────────────────────────
+
+function AllExperiments({server, onSelectExperiment}) {
+  const [experiments, setExperiments] = useState([]);
+
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      const data = await fetchJSON(`${server.url}/v1/experiments`);
+      if (active && data?.experiments) setExperiments(data.experiments);
+    }
+    load();
+    const iv = setInterval(load, POLL_INTERVAL);
+    return () => { active = false; clearInterval(iv); };
+  }, [server.url]);
+
+  if (!experiments.length) return null;
+
+  return (
+    <div>
+      <div className="text-[10px] text-gray-600 uppercase tracking-wider mb-2">
+        All Experiments — <span style={{color: server.color}}>{server.name}</span>
+      </div>
+      <div className="space-y-1">
+        {experiments.map(exp => (
+          <div key={exp.id} className="flex items-center gap-3 py-1.5 px-2 rounded text-[11px] hover:bg-gray-800/30 cursor-pointer"
+               onClick={() => onSelectExperiment(server, exp.id)}>
+            <StatusBadge status={exp.status} />
+            <span className="text-indigo-400 font-medium">{exp.id}</span>
+            {exp.description && <span className="text-gray-600 truncate">{exp.description}</span>}
+            <span className="ml-auto text-gray-700">{fmtAgo(exp.created_at)}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Main app ──────────────────────────────────────────────────────────────
+
+function App() {
+  const [statuses, setStatuses] = useState({});
+  const [selectedExp, setSelectedExp] = useState(null);  // {server, experimentId}
+
+  // Poll all servers
+  useEffect(() => {
+    let active = true;
+    async function poll() {
+      const results = {};
+      await Promise.all(SERVERS.map(async s => {
+        results[s.key] = await fetchJSON(`${s.url}/v1/status`);
+      }));
+      if (active) setStatuses(results);
+    }
+    poll();
+    const iv = setInterval(poll, POLL_INTERVAL);
+    return () => { active = false; clearInterval(iv); };
+  }, []);
+
+  function handleSelectExperiment(server, expId) {
+    setSelectedExp({server, experimentId: expId});
+  }
+
+  // Collect recent requests from all servers
+  const allRecent = SERVERS.map(s => ({
+    server: s,
+    requests: statuses[s.key]?.recent_requests || [],
+  })).filter(x => x.requests.length > 0);
+
+  return (
+    <div className="min-h-screen p-4 max-w-6xl mx-auto">
+      {/* Header */}
+      <div className="flex items-center gap-3 mb-6">
+        <h1 className="text-lg font-medium text-gray-200">Experiment Dashboard</h1>
+        <span className="text-[10px] text-gray-600 mt-0.5">
+          {SERVERS.map(s => s.name).join(' + ')} &middot; polls every {POLL_INTERVAL/1000}s
+        </span>
+        <a href="/frontend/" className="ml-auto text-[11px] text-indigo-400/60 hover:text-indigo-400">
+          Chat UI &rarr;
+        </a>
+      </div>
+
+      {selectedExp ? (
+        /* Experiment detail view */
+        <ExperimentDetail
+          server={selectedExp.server}
+          experimentId={selectedExp.experimentId}
+          onClose={() => setSelectedExp(null)}
+        />
+      ) : (
+        /* Overview */
+        <div className="space-y-6">
+          {/* Server cards */}
+          <div className={`grid gap-4 ${SERVERS.length > 1 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            {SERVERS.map(s => (
+              <ServerCard
+                key={s.key}
+                server={s}
+                status={statuses[s.key]}
+                onSelectExperiment={handleSelectExperiment}
+              />
+            ))}
+          </div>
+
+          {/* All experiments */}
+          {SERVERS.map(s => (
+            <AllExperiments
+              key={s.key}
+              server={s}
+              onSelectExperiment={handleSelectExperiment}
+            />
+          ))}
+
+          {/* Recent requests */}
+          {allRecent.map(({server, requests}) => (
+            <RecentTable
+              key={server.key}
+              requests={requests}
+              server={server}
+              serverName={server.name}
+            />
+          ))}
+
+          {/* Empty state */}
+          {Object.values(statuses).every(s => !s) && (
+            <div className="text-center py-20 text-gray-600">
+              <div className="text-2xl mb-2">Connecting...</div>
+              <div className="text-xs">Waiting for server responses</div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
