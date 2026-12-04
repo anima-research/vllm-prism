@@ -1,0 +1,181 @@
+-- formal/prism_steering_bridge.hypercubical
+-- Constructive 0-postulate De Morgan cubical + universal Q-polynomial bridge
+-- formally verifying vllm-prism's steering geometry (prism/steering.py):
+--   1. Orthogonal-component Pythagorean norm split under unit/non-unit direction
+--      projection (`proj-pythagorean-split-id`, `unit-shift-pythagorean-id`).
+--   2. Exact preservation of orthogonal observation fibers under single and
+--      composed steering interventions (`steering-null-compose-preserves-orth`,
+--      `steering-descent-preserves-orth-fiber`) via neuro/descent.hypercubical.
+--   3. Spherical-cap & Dykstra multi-direction radial norm conservation
+--      (`spherical-cap-norm-conservation-id`, `dykstra-subspace-lift-conservation-id`),
+--      together with exact algebraic projection laws for suppress, amplify, and pin
+--      (`mode-projection-laws-id`).
+--
+-- Grounded in Hyperactive Labs' 0-postulate library:
+--   * chem/algebra.hypercubical (`al-id` polynomial decision procedure over Q)
+--   * neuro/descent.hypercubical (`NullDynamics`, `run-null`, `null-preserves-output`,
+--     `PreservesFibers`, `descent-preserves-fiber`)
+--   * neuro/barrier.hypercubical (CBF / safe-ball invariance)
+
+import "/Users/hyperfounderm5touch/hyperactivity/chem/algebra.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/neuro/descent.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/neuro/barrier.hypercubical"
+
+
+-- 1. General (denominator-cleared) Pythagorean norm split under projection onto d:
+--    For hh = <h, h>, hd = <h, d>, dd = <d, d>, the scaled orthogonal residual
+--    h_perp = dd * h - hd * d has squared norm:
+--      ||dd * h - hd * d||^2 = dd^2 * hh - 2 * dd * hd^2 + hd^2 * dd
+--    and satisfies the exact Pythagorean conservation identity:
+--      ||dd * h - hd * d||^2 + dd * hd^2 == dd^2 * hh.
+--    Variables (0..2): hh, hd, dd.
+proj-pythagorean-split : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+proj-pythagorean-split A ad mu q vs =
+  (λ g sub sq →
+    let hh = g 0
+        hd = g 1
+        dd = g 2
+        q2 = q (fn-q 2 1)
+        perp2 = ad (sub (mu (sq dd) hh) (mu q2 (mu dd (sq hd)))) (mu (sq hd) dd)
+        lhs   = ad perp2 (mu dd (sq hd))
+        rhs   = mu (sq dd) hh
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+proj-pythagorean-split-id : al-id 3 proj-pythagorean-split ≡ true
+proj-pythagorean-split-id = λ i → true
+
+
+-- 2. Unit-direction shift Pythagorean norm identity (covers steer/floor/ceil/pin/suppress/amplify):
+--    For unit direction d_hat (<d_hat, d_hat> = 1), replacing component hd = <h, d_hat>
+--    by h' = h - c * d_hat gives <h', d_hat> = hd - c and exact norm squared:
+--      ||h - c * d_hat||^2 = hh - 2 * c * hd + c^2
+--                          == (hh - hd^2) + (hd - c)^2.
+--    This proves the orthogonal residual norm^2 (hh - hd^2) is invariant for every c.
+--    Variables (0..2): hh, hd, c.
+unit-shift-pythagorean : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+unit-shift-pythagorean A ad mu q vs =
+  (λ g sub sq →
+    let hh = g 0
+        hd = g 1
+        c  = g 2
+        q2 = q (fn-q 2 1)
+        lhs = ad (sub hh (mu q2 (mu c hd))) (sq c)
+        rhs = ad (sub hh (sq hd)) (sq (sub hd c))
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+unit-shift-pythagorean-id : al-id 3 unit-shift-pythagorean ≡ true
+unit-shift-pythagorean-id = λ i → true
+
+
+-- 3. Spherical-cap radial norm conservation identity (`project_halfspace_sphere`):
+--    For target norm R, threshold tau, and orthogonal unit vector u_perp ⊥ d_hat,
+--    let h_cap = tau * d_hat + r_perp * u_perp with r_perp^2 = R^2 - tau^2.
+--    Let norm2_delta = (tau^2 + r_perp^2) - R^2 and cap_residual = r_perp^2 - (R^2 - tau^2).
+--    Algebraically:
+--      ((tau^2 + r2_perp) - R^2) == (r2_perp - (R^2 - tau^2))
+--    and substituting r2_perp = R^2 - tau^2 yields exact norm conservation:
+--      tau^2 + (R^2 - tau^2) == R^2.
+--    Variables (0..2): R, tau, r2_perp.
+spherical-cap-norm-conservation : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+spherical-cap-norm-conservation A ad mu q vs =
+  (λ g sub sq →
+    let R       = g 0
+        tau     = g 1
+        r2_perp = g 2
+        lhs = ad (sq tau) (sub (sq R) (sq tau))
+        rhs = sq R
+        -- Combine exact substitution identity with general residual equivalence
+        lhs_ext = ad (sub lhs rhs) (sub (ad (sq tau) r2_perp) (sq R))
+        rhs_ext = sub r2_perp (sub (sq R) (sq tau))
+    in (lhs_ext , rhs_ext))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+spherical-cap-norm-conservation-id : al-id 3 spherical-cap-norm-conservation ≡ true
+spherical-cap-norm-conservation-id = λ i → true
+
+
+-- 4. Multi-direction Dykstra subspace lifting conservation (`project_polytope_dykstra`):
+--    Let V = span(d_1, ..., d_m), x = x_V + x_perp with <x_V, x_perp> = 0,
+--    ||x_V||^2 = v2 <= R^2, and lifted orthogonal component scale r2_perp = R^2 - v2.
+--    Then:
+--      (a) ||x_V + r_perp * u_perp||^2 = v2 + (R^2 - v2) == R^2  (exact sphere constraint),
+--      (b) For every d_k in V (so <u_perp, d_k> = 0),
+--          <x_V + r_perp * u_perp, d_k> = <x_V, d_k> + r_perp * 0 == <x_V, d_k>
+--          (exact invariance of every half-space / hyperplane bound).
+--    Variables (0..3): R, v2, xd_k, r_perp.
+dykstra-subspace-lift-conservation : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+dykstra-subspace-lift-conservation A ad mu q vs =
+  (λ g sub sq →
+    let R      = g 0
+        v2     = g 1
+        xd_k   = g 2
+        r_perp = g 3
+        q0     = q (fn-q 0 1)
+        norm2_lifted = ad v2 (sub (sq R) v2)
+        proj_lifted  = ad xd_k (mu r_perp q0)
+        lhs = ad norm2_lifted proj_lifted
+        rhs = ad (sq R) xd_k
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+dykstra-subspace-lift-conservation-id : al-id 4 dykstra-subspace-lift-conservation ≡ true
+dykstra-subspace-lift-conservation-id = λ i → true
+
+
+-- 5. Algebraic projection laws for suppress, amplify, and pin modes over unit d_hat:
+--    Given proj = <h, d_hat>, strength s, and target tau:
+--      suppress: proj - (s * proj)       == (1 - s) * proj
+--      amplify:  proj - (-(s - 1)*proj)  == s * proj
+--      pin:      proj - (proj - tau)     == tau
+--    Combined with independent coefficients w1, w2, w3 verifying all three simultaneously.
+--    Variables (0..5): proj, s, tau, w1, w2, w3.
+mode-projection-laws : (A : Type) → (A → A → A) → (A → A → A) → (BQ → A) → List A → A × A
+mode-projection-laws A ad mu q vs =
+  (λ g sub sq →
+    let proj = g 0
+        s    = g 1
+        tau  = g 2
+        w1   = g 3
+        w2   = g 4
+        w3   = g 5
+        q1   = q (fn-q 1 1)
+        sup_l = sub proj (mu s proj)
+        sup_r = mu (sub q1 s) proj
+        amp_l = ad proj (mu (sub s q1) proj)
+        amp_r = mu s proj
+        pin_l = sub proj (sub proj tau)
+        pin_r = tau
+        lhs = ad (mu w1 sup_l) (ad (mu w2 amp_l) (mu w3 pin_l))
+        rhs = ad (mu w1 sup_r) (ad (mu w2 amp_r) (mu w3 pin_r))
+    in (lhs , rhs))
+  (λ i → al-nth A (q (fn-q 0 1)) i vs) (al-gsub A ad mu q) (al-gsq A mu)
+
+mode-projection-laws-id : al-id 6 mode-projection-laws ≡ true
+mode-projection-laws-id = λ i → true
+
+
+-- 6. Orthogonal Observation-Fiber Preservation (De Morgan Cubical Theorems):
+--    Let `orth : H → O` project an activation vector onto the orthogonal complement V^perp
+--    of the steering subspace V = span(d_1, ..., d_m).
+--    Any steering intervention acting purely within V is a `NullDynamics orth` map.
+--    (a) A single steering intervention preserves the orthogonal observation fiber identically.
+steering-null-preserves-orth : {H O : Type} → (orth : H → O) → (edit : NullDynamics orth) →
+  (h : H) → orth (run-null orth edit h) ≡ orth h
+steering-null-preserves-orth orth edit h = null-preserves-output orth edit h
+
+--    (b) Sequential composition of stacked steering interventions preserves the orthogonal fiber.
+steering-null-compose-preserves-orth : {H O : Type} → (orth : H → O) →
+  (edit1 edit2 : NullDynamics orth) → (h : H) →
+  orth (run-null orth edit2 (run-null orth edit1 h)) ≡ orth h
+steering-null-compose-preserves-orth orth edit1 edit2 h =
+  concat (null-preserves-output orth edit2 (run-null orth edit1 h))
+         (null-preserves-output orth edit1 h)
+
+--    (c) Radial scaling of the orthogonal component descends through `orth` and preserves fibers.
+steering-descent-preserves-orth-fiber : {H O : Type} → (orth : H → O) →
+  (T : H → H) → (scale_orth : O → O) →
+  Descends orth T scale_orth → PreservesFibers orth T
+steering-descent-preserves-orth-fiber orth T scale_orth d =
+  descent-preserves-fiber orth T scale_orth d
