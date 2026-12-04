@@ -227,39 +227,391 @@ def _read_steering_cached(request_id: str, cache: dict) -> Optional[dict]:
 
 
 
+def _normalize_direction(direction: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """L2-normalize non-zero steering direction(s) along the last dimension.
+
+    Zero vectors (unused slots) remain zero so projection ops stay no-ops.
+    """
+    norm = direction.norm(dim=-1, keepdim=True)
+    return torch.where(norm > eps, direction / norm.clamp(min=eps),
+                       torch.zeros_like(direction))
+
+
+def _find_orthogonal_unit(basis: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Find a unit vector in R^D orthogonal to rows of orthonormal basis (r, D)."""
+    D = basis.shape[-1]
+    device = basis.device
+    dtype = basis.dtype
+    for idx in range(min(D, basis.shape[0] + 1)):
+        e = torch.zeros(D, device=device, dtype=dtype)
+        e[idx] = 1.0
+        if basis.shape[0] > 0:
+            e = e - (basis @ e) @ basis
+        n = e.norm()
+        if n > eps:
+            return e / n
+    return torch.zeros(D, device=device, dtype=dtype)
+
+
+def _orthonormal_basis(vectors: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+    """Modified Gram-Schmidt orthonormal basis for rows of vectors (M, D)."""
+    rows = []
+    for k in range(vectors.shape[0]):
+        v = vectors[k].clone()
+        for q in rows:
+            v = v - torch.dot(v, q) * q
+        n = v.norm()
+        if n > eps:
+            rows.append(v / n)
+    if not rows:
+        return torch.zeros((0, vectors.shape[-1]),
+                           device=vectors.device, dtype=vectors.dtype)
+    return torch.stack(rows, dim=0)
+
+
+def project_halfspace_sphere(
+    h: torch.Tensor,
+    direction: torch.Tensor,
+    threshold: float | torch.Tensor,
+    mode: str = "floor",
+    target_norm: Optional[float | torch.Tensor] = None,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Exact Euclidean projection onto the intersection of a half-space (or hyperplane)
+    and a sphere of radius ``target_norm`` (default ``||h||``).
+
+    For a unit direction d_hat and radius R = target_norm:
+      - mode="floor":  {x : ||x|| = R and <x, d_hat> >= threshold}
+      - mode="ceil":   {x : ||x|| = R and <x, d_hat> <= threshold}
+      - mode="pin":    {x : ||x|| = R and <x, d_hat> == threshold}
+
+    Whenever feasible (|threshold| <= R for pin, threshold <= R for floor,
+    threshold >= -R for ceil), the returned vector satisfies BOTH the half-space
+    bound AND ||h'|| == R simultaneously while preserving the orthogonal
+    direction h_perp / ||h_perp||.
+    """
+    was_1d = (h.ndim == 1)
+    h_in = h.unsqueeze(0) if was_1d else h
+    orig_dtype = h_in.dtype
+    h_f = h_in.float()
+    D = h_f.shape[-1]
+
+    d = direction.to(device=h_f.device, dtype=torch.float32)
+    if d.ndim == 1:
+        d = d.unsqueeze(0)
+    d_hat = _normalize_direction(d, eps=eps)
+
+    if target_norm is None:
+        R = h_f.norm(dim=-1, keepdim=True)
+    elif torch.is_tensor(target_norm):
+        R = target_norm.to(device=h_f.device, dtype=torch.float32)
+        if R.ndim == 0:
+            R = R.view(1, 1)
+        elif R.ndim == 1:
+            R = R.unsqueeze(-1)
+    else:
+        R = torch.full((h_f.shape[0], 1), float(target_norm),
+                       device=h_f.device, dtype=torch.float32)
+
+    tau = threshold
+    if not torch.is_tensor(tau):
+        tau = torch.full((h_f.shape[0], 1), float(tau),
+                         device=h_f.device, dtype=torch.float32)
+    else:
+        tau = tau.to(device=h_f.device, dtype=torch.float32)
+        if tau.ndim == 0:
+            tau = tau.view(1, 1)
+        elif tau.ndim == 1:
+            tau = tau.unsqueeze(-1)
+
+    if mode == "ceil":
+        d_hat = -d_hat
+        tau = -tau
+    elif mode not in ("floor", "pin"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'floor', 'ceil', or 'pin'")
+
+    d_norm = d_hat.norm(dim=-1, keepdim=True)
+    h_norm = h_f.norm(dim=-1, keepdim=True).clamp(min=eps)
+    h_sph = h_f * (R / h_norm)
+
+    proj_sph = (h_sph * d_hat).sum(dim=-1, keepdim=True)
+    tau_eff = torch.clamp(tau, min=-R, max=R)
+
+    proj_h = (h_f * d_hat).sum(dim=-1, keepdim=True)
+    h_perp = h_f - proj_h * d_hat
+    perp_norm = h_perp.norm(dim=-1, keepdim=True)
+    r_perp = torch.sqrt(torch.clamp(R * R - tau_eff * tau_eff, min=0.0))
+
+    # Handle degenerate case where h is parallel to d_hat (h_perp == 0)
+    u_perp = h_perp / perp_norm.clamp(min=eps)
+    if (perp_norm <= eps).any() and (r_perp > eps).any() and D > 1:
+        u_perp = u_perp.clone()
+        for bi in range(h_f.shape[0]):
+            if perp_norm[bi, 0] <= eps and r_perp[bi, 0] > eps:
+                d_row = d_hat[bi if d_hat.shape[0] > 1 else 0]
+                if d_row.norm() > eps:
+                    u_perp[bi] = _find_orthogonal_unit(d_row.unsqueeze(0), eps=eps)
+
+    h_cap = tau_eff * d_hat + r_perp * u_perp
+
+    if mode == "pin":
+        result = torch.where(d_norm > eps, h_cap, h_sph)
+    else:
+        already_ok = (proj_sph >= tau - 1e-6)
+        result = torch.where((d_norm <= eps) | already_ok, h_sph, h_cap)
+
+    result = result.to(orig_dtype)
+    return result.squeeze(0) if was_1d else result
+
+
+def project_polytope_dykstra(
+    h: torch.Tensor,
+    directions: torch.Tensor | list[torch.Tensor],
+    thresholds: torch.Tensor | list[float],
+    modes: Optional[list[str]] = None,
+    target_norm: Optional[float | torch.Tensor] = None,
+    max_iter: int = 64,
+    tol: float = 1e-6,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Exact Dykstra projection onto an intersection of half-spaces/hyperplanes,
+    optionally intersected with the sphere ``||x|| == target_norm``.
+
+    Solves:
+      - Without target_norm:
+            argmin_x ||x - h||^2  s.t.  constraint_k(x) for all k
+      - With target_norm = R:
+            projects onto P ∩ B_R via Dykstra's algorithm, then lifts the
+            component orthogonal to span(directions) so that BOTH every
+            half-space/hyperplane constraint AND ||x|| == R hold simultaneously
+            whenever P ∩ B_R is feasible.
+
+    Args:
+        h: Input activation tensor of shape (D,) or (B, D).
+        directions: (M, D) tensor or list of M (D,) direction vectors.
+        thresholds: (M,) tensor or list of M scalar thresholds.
+        modes: Optional list of M mode strings in {"floor", "ceil", "pin"}.
+            Defaults to all "floor".
+        target_norm: Optional sphere radius R (float, 0-D, 1-D (B,), or (B, 1)).
+        max_iter: Maximum Dykstra cycles.
+        tol: Convergence tolerance on step change and constraint violation.
+        eps: Numerical floor for norm divisions.
+    """
+    was_1d = (h.ndim == 1)
+    h_in = h.unsqueeze(0) if was_1d else h
+    orig_dtype = h_in.dtype
+    x = h_in.float().clone()
+    B, D = x.shape
+
+    if isinstance(directions, (list, tuple)):
+        if len(directions) == 0:
+            if target_norm is not None:
+                R = (target_norm.to(device=x.device, dtype=torch.float32)
+                     if torch.is_tensor(target_norm)
+                     else torch.full((B, 1), float(target_norm), device=x.device))
+                if R.ndim == 1:
+                    R = R.unsqueeze(-1)
+                x = x * (R / x.norm(dim=-1, keepdim=True).clamp(min=eps))
+            return x.to(orig_dtype).squeeze(0) if was_1d else x.to(orig_dtype)
+        dirs_t = torch.stack([
+            d.to(device=x.device, dtype=torch.float32)
+            if torch.is_tensor(d) else torch.tensor(d, device=x.device, dtype=torch.float32)
+            for d in directions
+        ], dim=0)
+    else:
+        dirs_t = directions.to(device=x.device, dtype=torch.float32)
+
+    if isinstance(thresholds, (list, tuple)):
+        thresh_t = torch.tensor(thresholds, device=x.device, dtype=torch.float32)
+    else:
+        thresh_t = thresholds.to(device=x.device, dtype=torch.float32)
+
+    M = dirs_t.shape[0]
+    if modes is None:
+        modes = ["floor"] * M
+
+    # Filter out zero directions and normalize active constraints into (d_hat, tau, is_pin)
+    active_dirs = []
+    active_taus = []
+    active_pins = []
+    for k in range(M):
+        n = dirs_t[k].norm()
+        if n <= eps:
+            continue
+        d_hat = dirs_t[k] / n
+        tau_k = thresh_t[k]
+        mk = modes[k]
+        if mk == "ceil":
+            d_hat = -d_hat
+            tau_k = -tau_k
+            is_pin = False
+        elif mk == "floor":
+            is_pin = False
+        elif mk == "pin":
+            is_pin = True
+        else:
+            raise ValueError(f"Unsupported constraint mode {mk!r}")
+        active_dirs.append(d_hat)
+        active_taus.append(tau_k)
+        active_pins.append(is_pin)
+
+    R = None
+    if target_norm is not None:
+        if torch.is_tensor(target_norm):
+            R = target_norm.to(device=x.device, dtype=torch.float32)
+            if R.ndim == 0:
+                R = R.view(1, 1).expand(B, 1)
+            elif R.ndim == 1:
+                R = R.unsqueeze(-1)
+        else:
+            R = torch.full((B, 1), float(target_norm),
+                           device=x.device, dtype=torch.float32)
+
+    M_act = len(active_dirs)
+    if M_act == 0:
+        if R is not None:
+            x = x * (R / x.norm(dim=-1, keepdim=True).clamp(min=eps))
+        return x.to(orig_dtype).squeeze(0) if was_1d else x.to(orig_dtype)
+
+    # Single-constraint closed-form fast path when target_norm is requested
+    if M_act == 1 and R is not None:
+        res = project_halfspace_sphere(
+            x, active_dirs[0], active_taus[0],
+            mode="pin" if active_pins[0] else "floor",
+            target_norm=R, eps=eps,
+        )
+        return res.to(orig_dtype).squeeze(0) if was_1d else res.to(orig_dtype)
+
+    # Dykstra's alternating projection onto H_1 ∩ ... ∩ H_{M_act} (∩ B_R)
+    p = [torch.zeros_like(x) for _ in range(M_act)]
+    p_ball = torch.zeros_like(x) if R is not None else None
+
+    for _ in range(max_iter):
+        x_prev = x.clone()
+        for k in range(M_act):
+            d_k = active_dirs[k].unsqueeze(0)  # (1, D)
+            tau_k = active_taus[k]
+            y = x + p[k]
+            proj = (y * d_k).sum(dim=-1, keepdim=True)
+            if active_pins[k]:
+                corr = proj - tau_k
+            else:
+                corr = torch.clamp(proj - tau_k, max=0.0)
+            x_new = y - corr * d_k
+            p[k] = y - x_new
+            x = x_new
+
+        if R is not None:
+            y = x + p_ball
+            y_norm = y.norm(dim=-1, keepdim=True).clamp(min=eps)
+            x_new = y * torch.clamp(R / y_norm, max=1.0)
+            p_ball = y - x_new
+            x = x_new
+
+        step_diff = (x - x_prev).abs().max().item()
+        if step_diff <= tol:
+            # Verify all half-space/hyperplane constraints are satisfied
+            max_viol = 0.0
+            for k in range(M_act):
+                proj = (x * active_dirs[k].unsqueeze(0)).sum(dim=-1)
+                if active_pins[k]:
+                    viol = (proj - active_taus[k]).abs().max().item()
+                else:
+                    viol = torch.clamp(active_taus[k] - proj, min=0.0).max().item()
+                if viol > max_viol:
+                    max_viol = viol
+            if max_viol <= tol:
+                break
+
+    # If target_norm is set and ||x|| < R, lift strictly within V^perp = span(d_k)^perp
+    # so every constraint <x, d_k> stays invariant while ||x|| == R exactly.
+    if R is not None:
+        Q = _orthonormal_basis(torch.stack(active_dirs, dim=0), eps=1e-7)  # (r, D)
+        r = Q.shape[0]
+        x_V = (x @ Q.t()) @ Q  # (B, D)
+        x_perp = x - x_V
+        x_V_norm2 = (x_V * x_V).sum(dim=-1, keepdim=True)
+        R2 = R * R
+        feasible = (x_V_norm2 <= R2 + 1e-5) & (r < D)
+        r_perp = torch.sqrt(torch.clamp(R2 - x_V_norm2, min=0.0))
+        perp_norm = x_perp.norm(dim=-1, keepdim=True)
+        u_perp = x_perp / perp_norm.clamp(min=eps)
+
+        if (feasible & (perp_norm <= eps) & (r_perp > eps)).any():
+            u_fallback = _find_orthogonal_unit(Q, eps=eps)
+            u_perp = torch.where(
+                feasible & (perp_norm <= eps) & (r_perp > eps),
+                u_fallback.unsqueeze(0).expand_as(u_perp),
+                u_perp,
+            )
+
+        x_lifted = x_V + r_perp * u_perp
+        x_scaled = x * (R / x.norm(dim=-1, keepdim=True).clamp(min=eps))
+        x = torch.where(feasible, x_lifted, x_scaled)
+
+    result = x.to(orig_dtype)
+    return result.squeeze(0) if was_1d else result
+
+
 def _steer_op(h, direction, strength, itype):
     """Apply intervention to a single vector.
 
+    Non-zero directions are L2-normalized before projection so threshold/gain
+    modes satisfy exact unit-direction geometry.
+
     Types:
-      steer:    h += strength * direction
-      floor:    h -= min(proj - strength, 0) * d  (paper's "activation capping")
-      ceil:     h -= max(proj - strength, 0) * d  (inverse cap)
+      steer:    h += strength * d_hat
+      suppress: h -= strength * <h, d_hat> * d_hat
+      floor:    h -= min(<h, d_hat> - strength, 0) * d_hat  (activation capping)
+      ceil:     h -= max(<h, d_hat> - strength, 0) * d_hat  (inverse cap)
+      amplify:  h += (strength - 1) * <h, d_hat> * d_hat
+      pin:      h -= (<h, d_hat> - strength) * d_hat
     """
+    d = _normalize_direction(direction)
     if itype == "steer":
-        return h + strength * direction
+        return h + strength * d
+    elif itype == "suppress":
+        proj = torch.dot(h, d)
+        return h - (strength * proj) * d
     elif itype == "floor":
-        proj = torch.dot(h, direction)
+        proj = torch.dot(h, d)
         correction = torch.clamp(proj - strength, max=0.0)
-        return h - correction * direction
+        return h - correction * d
     elif itype == "ceil":
-        proj = torch.dot(h, direction)
+        proj = torch.dot(h, d)
         correction = torch.clamp(proj - strength, min=0.0)
-        return h - correction * direction
+        return h - correction * d
+    elif itype == "amplify":
+        proj = torch.dot(h, d)
+        return h + ((strength - 1.0) * proj) * d
+    elif itype == "pin":
+        proj = torch.dot(h, d)
+        return h - (proj - strength) * d
     return h
 
 
 def _steer_op_batch(h_batch, direction, strength, itype):
     """Apply intervention to a batch of vectors. h_batch: (N, D)."""
+    d = _normalize_direction(direction)
     if itype == "steer":
-        return h_batch + strength * direction.unsqueeze(0)
+        return h_batch + strength * d.unsqueeze(0)
+    elif itype == "suppress":
+        proj = (h_batch @ d).unsqueeze(-1)
+        return h_batch - (strength * proj) * d.unsqueeze(0)
     elif itype == "floor":
-        proj = (h_batch @ direction).unsqueeze(-1)
+        proj = (h_batch @ d).unsqueeze(-1)
         correction = torch.clamp(proj - strength, max=0.0)
-        return h_batch - correction * direction.unsqueeze(0)
+        return h_batch - correction * d.unsqueeze(0)
     elif itype == "ceil":
-        proj = (h_batch @ direction).unsqueeze(-1)
+        proj = (h_batch @ d).unsqueeze(-1)
         correction = torch.clamp(proj - strength, min=0.0)
-        return h_batch - correction * direction.unsqueeze(0)
+        return h_batch - correction * d.unsqueeze(0)
+    elif itype == "amplify":
+        proj = (h_batch @ d).unsqueeze(-1)
+        return h_batch + ((strength - 1.0) * proj) * d.unsqueeze(0)
+    elif itype == "pin":
+        proj = (h_batch @ d).unsqueeze(-1)
+        return h_batch - (proj - strength) * d.unsqueeze(0)
     return h_batch
 
 
@@ -276,12 +628,20 @@ def _renormalize(h_modified, original_norm):
 # Type encoding for branchless steering
 TYPE_NONE = 0
 TYPE_STEER = 1
+TYPE_SUPPRESS = 2
 TYPE_FLOOR = 3
 TYPE_CEIL = 4
+TYPE_AMPLIFY = 5
+TYPE_PIN = 6
 
 _TYPE_MAP = {
-    "none": TYPE_NONE, "steer": TYPE_STEER,
-    "floor": TYPE_FLOOR, "ceil": TYPE_CEIL,
+    "none": TYPE_NONE,
+    "steer": TYPE_STEER,
+    "suppress": TYPE_SUPPRESS,
+    "floor": TYPE_FLOOR,
+    "ceil": TYPE_CEIL,
+    "amplify": TYPE_AMPLIFY,
+    "pin": TYPE_PIN,
 }
 
 # Defaults — can be overridden per SteeringLayer
@@ -395,8 +755,8 @@ def _inline_steer_inplace(h: torch.Tensor, capture_hs: torch.Tensor,
                                         chunk_offsets)
     elif B <= MB:
         # Decode: use pre-filled buffers (fast path)
-        # All ops are branchless (no Python conditionals that read GPU
-        # tensors) so this path is safe during CUDA graph capture.
+        # All ops in the default branch are branchless (no Python conditionals
+        # that read GPU tensors) so this path is safe during CUDA graph capture.
         MI = state.max_interventions
         renorm_mask = state.renorm[:B]
 
@@ -404,30 +764,84 @@ def _inline_steer_inplace(h: torch.Tensor, capture_hs: torch.Tensor,
         # Always computed — branchless. When renorm is off, scale=1.0 → no-op.
         orig_norms = h.norm(dim=-1, keepdim=True)
 
-        # Steer (accumulated into one combined vector)
-        h.add_(state.steer_scale[:B] * state.steer_dir[:B])
+        capturing = h.is_cuda and torch.cuda.is_current_stream_capturing()
+        exact_specs = getattr(state, '_exact_specs', None)
 
-        # Floor: up to MI per request. Unused slots have d=0 → no-op.
-        # h -= clamp(proj - thresh, max=0) * d → pushes proj UP toward threshold
-        for j in range(MI):
-            f_dir = state.floor_dirs[:B, j]     # (B, D)
-            f_thresh = state.floor_threshs[:B, j]  # (B, 1)
-            proj_f = (h * f_dir).sum(-1, keepdim=True)
-            h.add_(-torch.clamp(proj_f - f_thresh, max=0.0) * f_dir)
+        if hasattr(state, 'interv_types') and not (not capturing and exact_specs):
+            # Unified branchless 6-mode decode loop (exact parity with SteeringLayer)
+            h_f = h.float()
+            for j in range(MI):
+                d = _normalize_direction(state.interv_dirs[:B, j].float())  # (B, D)
+                s = state.interv_strengths[:B, j].float()                   # (B,)
+                t = state.interv_types[:B, j]                               # (B,)
 
-        # Ceil: up to MI per request. Unused slots have d=0 → no-op.
-        # h -= clamp(proj - thresh, min=0) * d → pushes proj DOWN toward threshold
-        for j in range(MI):
-            c_dir = state.ceil_dirs[:B, j]      # (B, D)
-            c_thresh = state.ceil_threshs[:B, j]  # (B, 1)
-            proj_c = (h * c_dir).sum(-1, keepdim=True)
-            h.add_(-torch.clamp(proj_c - c_thresh, min=0.0) * c_dir)
+                proj = (h_f * d).sum(dim=-1)
+                diff = proj - s
+                zeros = torch.zeros_like(s)
+                corrections = torch.stack([
+                    zeros,                              # 0: none
+                    -s,                                 # 1: steer
+                    s * proj,                           # 2: suppress
+                    torch.clamp(diff, max=0.0),         # 3: floor
+                    torch.clamp(diff, min=0.0),         # 4: ceil
+                    -(s - 1.0) * proj,                  # 5: amplify
+                    diff,                               # 6: pin
+                ], dim=-1)  # (B, 7)
+                c = corrections.gather(1, t.unsqueeze(1)).squeeze(1)
+                h_f = h_f - c.unsqueeze(1) * d
 
-        # Renormalize: branchless. renorm_mask=False → scale=1.0 → no-op.
-        new_norms = h.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-        scale = torch.where(renorm_mask, orig_norms / new_norms,
-                            torch.ones_like(new_norms))
-        h.mul_(scale)
+            new_norms = h_f.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+            scale = torch.where(renorm_mask, orig_norms.float() / new_norms,
+                                torch.ones_like(new_norms))
+            h.copy_((h_f * scale).to(h.dtype))
+        elif not capturing and exact_specs:
+            # Per-request exact path when spherical-cap / Dykstra polytope
+            # projection is needed (e.g. stacked floor/ceil/pin or renorm+constraint).
+            h_f = h.float()
+            for i in range(B):
+                spec = exact_specs[i] if i < len(exact_specs) else None
+                if not spec:
+                    continue
+                row = h_f[i]
+                orig_r = orig_norms[i, 0]
+                use_renorm = bool(renorm_mask[i, 0].item())
+                constraints_dirs = []
+                constraints_taus = []
+                constraints_modes = []
+                for itype, d_vec, strength in spec:
+                    if itype in ("floor", "ceil", "pin"):
+                        constraints_dirs.append(d_vec)
+                        constraints_taus.append(strength)
+                        constraints_modes.append(itype)
+                    else:
+                        row = _steer_op(row, d_vec, strength, itype)
+                if constraints_dirs:
+                    row = project_polytope_dykstra(
+                        row, constraints_dirs, constraints_taus,
+                        modes=constraints_modes,
+                        target_norm=orig_r if use_renorm else None,
+                    )
+                elif use_renorm:
+                    row = _renormalize(row.unsqueeze(0), orig_r.view(1, 1)).squeeze(0)
+                h_f[i] = row
+            h.copy_(h_f.to(h.dtype))
+        else:
+            # Fallback for manually constructed legacy InlineState without interv_types
+            h.add_(state.steer_scale[:B] * state.steer_dir[:B])
+            for j in range(MI):
+                f_dir = _normalize_direction(state.floor_dirs[:B, j])
+                f_thresh = state.floor_threshs[:B, j]
+                proj_f = (h * f_dir).sum(-1, keepdim=True)
+                h.add_(-torch.clamp(proj_f - f_thresh, max=0.0) * f_dir)
+            for j in range(MI):
+                c_dir = _normalize_direction(state.ceil_dirs[:B, j])
+                c_thresh = state.ceil_threshs[:B, j]
+                proj_c = (h * c_dir).sum(-1, keepdim=True)
+                h.add_(-torch.clamp(proj_c - c_thresh, min=0.0) * c_dir)
+            new_norms = h.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+            scale = torch.where(renorm_mask, orig_norms / new_norms,
+                                torch.ones_like(new_norms))
+            h.mul_(scale)
     # else: B > MB and decode — profiling batch, skip steering
 
 
@@ -472,6 +886,8 @@ def _apply_prefill_steering_inplace(h: torch.Tensor, state,
             if isinstance(current_list, dict):
                 current_list = [current_list]
             orig_norm = h[offset].norm().unsqueeze(0) if renorm else None
+            exact_proj = config.get("exact_projection", False)
+            c_dirs, c_taus, c_modes = [], [], []
             modified = False
             for interv in current_list:
                 if interv.get("layer") != layer_idx:
@@ -479,13 +895,25 @@ def _apply_prefill_steering_inplace(h: torch.Tensor, state,
                 direction = interv.get("direction")
                 if direction is None:
                     continue
-                d = torch.tensor(direction, device=device, dtype=dtype)
-                _steer_slice_inplace(
-                    h, offset, offset + 1, d,
-                    interv.get("strength", 1.0),
-                    interv.get("type", "steer"))
+                d = torch.tensor(direction, device=device, dtype=torch.float32)
+                itype = interv.get("type", "steer")
+                strength = float(interv.get("strength", 1.0))
+                if itype in ("floor", "ceil", "pin") and (renorm or exact_proj):
+                    c_dirs.append(d)
+                    c_taus.append(strength)
+                    c_modes.append(itype)
+                else:
+                    _steer_slice_inplace(
+                        h, offset, offset + 1, d, strength, itype)
                 modified = True
-            if modified and renorm:
+            if c_dirs:
+                proj_vec = project_polytope_dykstra(
+                    h[offset], c_dirs, c_taus,
+                    modes=c_modes,
+                    target_norm=orig_norm[0] if renorm else None,
+                )
+                h[offset].copy_(proj_vec.to(h.dtype))
+            elif modified and renorm:
                 new_norm = h[offset].norm().clamp(min=1e-8)
                 h[offset].mul_(orig_norm / new_norm)
         else:
@@ -505,16 +933,23 @@ def _apply_prefill_steering_inplace(h: torch.Tensor, state,
                 direction = r.get("direction")
                 if direction is None:
                     continue
-                d = torch.tensor(direction, device=device, dtype=dtype)
-                if renorm:
+                d = torch.tensor(direction, device=device, dtype=torch.float32)
+                itype = r.get("type", "steer")
+                strength = float(r.get("strength", 1.0))
+                if renorm and itype in ("floor", "ceil", "pin"):
                     orig_norms = h[rs:re].norm(dim=-1, keepdim=True)
-                _steer_slice_inplace(
-                    h, rs, re, d,
-                    r.get("strength", 1.0),
-                    r.get("type", "steer"))
-                if renorm:
-                    new_norms = h[rs:re].norm(dim=-1, keepdim=True).clamp(min=1e-8)
-                    h[rs:re].mul_(orig_norms / new_norms)
+                    proj_slice = project_halfspace_sphere(
+                        h[rs:re], d, strength, mode=itype,
+                        target_norm=orig_norms,
+                    )
+                    h[rs:re].copy_(proj_slice.to(h.dtype))
+                else:
+                    if renorm:
+                        orig_norms = h[rs:re].norm(dim=-1, keepdim=True)
+                    _steer_slice_inplace(h, rs, re, d, strength, itype)
+                    if renorm:
+                        new_norms = h[rs:re].norm(dim=-1, keepdim=True).clamp(min=1e-8)
+                        h[rs:re].mul_(orig_norms / new_norms)
 
         offset += slen
 
@@ -522,20 +957,39 @@ def _apply_prefill_steering_inplace(h: torch.Tensor, state,
 def _steer_slice_inplace(h: torch.Tensor, start: int, end: int,
                           direction: torch.Tensor, strength: float,
                           itype: str):
-    """Apply a single intervention to h[start:end] in-place."""
+    """Apply a single intervention to h[start:end] in-place.
+
+    Supports all 6 modes (steer, suppress, floor, ceil, amplify, pin) and
+    L2-normalizes non-zero directions prior to projection.
+    """
     s = h[start:end]  # view — modifies h directly
-    d = direction.unsqueeze(0)  # (1, D) for broadcasting
+    d_hat = _normalize_direction(direction.to(device=s.device, dtype=torch.float32))
+    d = d_hat.unsqueeze(0)  # (1, D) for broadcasting
+    s_f = s.float()
 
     if itype == "steer":
-        s.add_(strength * d)
+        s_f = s_f + strength * d
+    elif itype == "suppress":
+        proj = (s_f * d).sum(-1, keepdim=True)
+        s_f = s_f - (strength * proj) * d
     elif itype == "floor":
-        proj = (s * d).sum(-1, keepdim=True)
+        proj = (s_f * d).sum(-1, keepdim=True)
         # h -= clamp(proj - strength, max=0) * d → pushes proj UP toward threshold
-        s.add_(-torch.clamp(proj - strength, max=0.0) * d)
+        s_f = s_f - torch.clamp(proj - strength, max=0.0) * d
     elif itype == "ceil":
-        proj = (s * d).sum(-1, keepdim=True)
+        proj = (s_f * d).sum(-1, keepdim=True)
         # h -= clamp(proj - strength, min=0) * d → pushes proj DOWN toward threshold
-        s.add_(-torch.clamp(proj - strength, min=0.0) * d)
+        s_f = s_f - torch.clamp(proj - strength, min=0.0) * d
+    elif itype == "amplify":
+        proj = (s_f * d).sum(-1, keepdim=True)
+        s_f = s_f + ((strength - 1.0) * proj) * d
+    elif itype == "pin":
+        proj = (s_f * d).sum(-1, keepdim=True)
+        s_f = s_f - (proj - strength) * d
+    else:
+        return
+
+    s.copy_(s_f.to(s.dtype))
 
 
 @_apply_steering_op.register_fake
@@ -749,6 +1203,7 @@ class SteeringLayer(nn.Module):
 
     def forward(self, *args, **kwargs):
         """Execute wrapped layer, then steer + project."""
+        output = self.wrapped_layer(*args, **kwargs)
 
         if self._is_decode_step:
             return self._decode_forward(output)
@@ -758,23 +1213,37 @@ class SteeringLayer(nn.Module):
     # ─── Decode path (CUDA-graph-compatible) ─────────────────────────────
 
     def _decode_forward(self, output):
-        """Decode path: apply_steering custom op (steer + capture).
+        """Decode path: apply_steering custom op (steer + capture), or
+        branchless SteeringLayer buffers when used standalone.
 
         Single splitting point per hooked layer. In-place steering via
         custom op — tensor data is steered during eager execution,
         original output flows through unchanged in the graph.
         """
+        if self.layer_idx in _INLINE_STATES:
+            if self.output_format == "hs_residual":
+                hs, residual = output
+                torch.ops.probe_server.apply_steering(residual, hs,
+                                                       self.layer_idx)
+            elif self.output_format == "tuple":
+                torch.ops.probe_server.apply_steering(output[0], output[0],
+                                                       self.layer_idx)
+            else:
+                torch.ops.probe_server.apply_steering(output, output,
+                                                       self.layer_idx)
+            return output
+
+        # Standalone SteeringLayer path (no InlineState registered)
         if self.output_format == "hs_residual":
             hs, residual = output
-            torch.ops.probe_server.apply_steering(residual, hs,
-                                                   self.layer_idx)
+            steered = self._do_steering(residual.float()).to(residual.dtype)
+            return (hs, steered)
         elif self.output_format == "tuple":
-            torch.ops.probe_server.apply_steering(output[0], output[0],
-                                                   self.layer_idx)
+            h = output[0]
+            steered = self._do_steering(h.float()).to(h.dtype)
+            return (steered,) + output[1:]
         else:
-            torch.ops.probe_server.apply_steering(output, output,
-                                                   self.layer_idx)
-        return output
+            return self._do_steering(output.float()).to(output.dtype)
 
     def _capture_hook(self, module, input, output):
         """Forward hook on wrapped_layer for prefill capture.
@@ -892,7 +1361,8 @@ class SteeringLayer(nn.Module):
         for j in range(self.max_interventions):
             # select(1, j) picks intervention j; narrow(0, 0, B) picks first B requests
             # Both are dynamo-friendly (no data-dependent shapes)
-            d = self.steer_directions.select(1, j).narrow(0, 0, B)   # (B, D)
+            d = _normalize_direction(
+                self.steer_directions.select(1, j).narrow(0, 0, B))  # (B, D)
             s = self.steer_strengths.select(1, j).narrow(0, 0, B)    # (B,)
             t = self.steer_type_id.select(1, j).narrow(0, 0, B)      # (B,)
 
@@ -960,8 +1430,6 @@ class SteeringLayer(nn.Module):
         if not req_ids:
             return output
 
-            return output
-
         # Debug: trace capture path
         batch_state = _get_batch_state()
         enc_reqs = [r for r in req_ids if r.startswith("enc-")]
@@ -1025,18 +1493,31 @@ class SteeringLayer(nn.Module):
             current_list = config.get("current", [])
             if isinstance(current_list, dict):
                 current_list = [current_list]
+            orig_norm = h_steer_f[seq_start].norm().view(1, 1) if renorm else None
+            exact_proj = config.get("exact_projection", False)
+            c_dirs, c_taus, c_modes = [], [], []
             for current in current_list:
                 if current.get("layer") != self.layer_idx:
                     continue
                 d = torch.tensor(current["direction"],
                                  device=device, dtype=torch.float32)
-                orig_norm = h_steer_f[seq_start].norm().unsqueeze(0) if renorm else None
-                h_steer_f[seq_start] = _steer_op(
-                    h_steer_f[seq_start], d,
-                    current.get("strength", 1.0),
-                    current.get("type", "steer"))
+                itype = current.get("type", "steer")
+                strength = float(current.get("strength", 1.0))
+                if itype in ("floor", "ceil", "pin") and (renorm or exact_proj):
+                    c_dirs.append(d)
+                    c_taus.append(strength)
+                    c_modes.append(itype)
+                else:
+                    h_steer_f[seq_start] = _steer_op(
+                        h_steer_f[seq_start], d, strength, itype)
                 modified = True
-            if modified and renorm:
+            if c_dirs:
+                h_steer_f[seq_start] = project_polytope_dykstra(
+                    h_steer_f[seq_start], c_dirs, c_taus,
+                    modes=c_modes,
+                    target_norm=orig_norm[0, 0] if renorm else None,
+                )
+            elif modified and renorm:
                 h_steer_f[seq_start] = _renormalize(
                     h_steer_f[seq_start].unsqueeze(0), orig_norm).squeeze(0)
         else:
@@ -1174,7 +1655,11 @@ def _install_inline_steering(layer: nn.Module, layer_idx: int,
     state.floor_threshs = torch.zeros(MB, MI, 1, device=device, dtype=dtype)
     state.ceil_dirs = torch.zeros(MB, MI, D, device=device, dtype=dtype)
     state.ceil_threshs = torch.zeros(MB, MI, 1, device=device, dtype=dtype)
+    state.interv_dirs = torch.zeros(MB, MI, D, device=device, dtype=dtype)
+    state.interv_strengths = torch.zeros(MB, MI, device=device, dtype=dtype)
+    state.interv_types = torch.zeros(MB, MI, device=device, dtype=torch.int64)
     state.renorm = torch.zeros(MB, 1, device=device, dtype=torch.bool)
+    state._exact_specs = None
     state.max_batch = MB
     state.max_interventions = MI
     state.capture_add_hs = (output_format == "hs_residual")
@@ -1270,7 +1755,11 @@ def _install_classswap_steering(layer: nn.Module, layer_idx: int,
     state.floor_threshs = torch.zeros(MB, MI, 1, device=device, dtype=dtype)
     state.ceil_dirs = torch.zeros(MB, MI, D, device=device, dtype=dtype)
     state.ceil_threshs = torch.zeros(MB, MI, 1, device=device, dtype=dtype)
+    state.interv_dirs = torch.zeros(MB, MI, D, device=device, dtype=dtype)
+    state.interv_strengths = torch.zeros(MB, MI, device=device, dtype=dtype)
+    state.interv_types = torch.zeros(MB, MI, device=device, dtype=torch.int64)
     state.renorm = torch.zeros(MB, 1, device=device, dtype=torch.bool)
+    state._exact_specs = None
     state.max_batch = MB
     state.max_interventions = MI
     state.capture_add_hs = (output_format == "hs_residual")
@@ -1359,25 +1848,38 @@ def _sync_inline_buffers(state: InlineState, req_ids: list,
         state.floor_threshs[:B].zero_()
         state.ceil_dirs[:B].zero_()
         state.ceil_threshs[:B].zero_()
+        if hasattr(state, 'interv_types'):
+            state.interv_dirs[:B].zero_()
+            state.interv_strengths[:B].zero_()
+            state.interv_types[:B].zero_()
         state.renorm[:B].zero_()
+        state._exact_specs = None
         return
 
     # Decode step: fill buffers from /dev/shm configs
     MI = state.max_interventions
+    device = state.steer_dir.device
     steer_dir = torch.zeros(B, D, dtype=torch.float32)
     steer_scale = torch.zeros(B, 1, dtype=torch.float32)
     floor_dirs = torch.zeros(B, MI, D, dtype=torch.float32)
     floor_threshs = torch.zeros(B, MI, 1, dtype=torch.float32)
     ceil_dirs = torch.zeros(B, MI, D, dtype=torch.float32)
     ceil_threshs = torch.zeros(B, MI, 1, dtype=torch.float32)
+    interv_dirs = torch.zeros(B, MI, D, dtype=torch.float32)
+    interv_strengths = torch.zeros(B, MI, dtype=torch.float32)
+    interv_types = torch.zeros(B, MI, dtype=torch.int64)
     renorm_cpu = torch.zeros(B, 1, dtype=torch.bool)
+    exact_specs = [None] * B
+    any_exact = False
 
     for i, rid in enumerate(req_ids):
         config = _read_steering_cached(rid, state._steering_cache)
         if config is None:
             continue
 
-        renorm_cpu[i, 0] = config.get("renorm", False)
+        use_renorm = bool(config.get("renorm", False))
+        renorm_cpu[i, 0] = use_renorm
+        exact_flag = bool(config.get("exact_projection", False))
 
         current_list = config.get("current", [])
         if isinstance(current_list, dict):
@@ -1385,6 +1887,9 @@ def _sync_inline_buffers(state: InlineState, req_ids: list,
 
         n_floor = 0
         n_ceil = 0
+        n_interv = 0
+        n_constraints = 0
+        req_spec = []
         for intervention in current_list:
             if intervention.get("layer") != layer_idx:
                 continue
@@ -1394,12 +1899,21 @@ def _sync_inline_buffers(state: InlineState, req_ids: list,
 
             itype = intervention.get("type", "steer")
             strength = float(intervention.get("strength", 1.0))
-            d = torch.tensor(direction, dtype=torch.float32)
+            d = _normalize_direction(torch.tensor(direction, dtype=torch.float32))
+            tid = _TYPE_MAP.get(itype, TYPE_NONE)
+
+            if tid != TYPE_NONE and n_interv < MI:
+                interv_dirs[i, n_interv] = d
+                interv_strengths[i, n_interv] = strength
+                interv_types[i, n_interv] = tid
+                n_interv += 1
+
+            if tid != TYPE_NONE:
+                req_spec.append((itype, d.to(device=device), strength))
+                if itype in ("floor", "ceil", "pin"):
+                    n_constraints += 1
 
             if itype == "steer":
-                # Accumulate: multiple steers sum linearly.
-                # steer_dir stores the combined s1*d1 + s2*d2 + ...
-                # steer_scale is fixed at 1.0 (strength baked into direction).
                 steer_dir[i] += strength * d
                 steer_scale[i, 0] = 1.0
             elif itype == "floor" and n_floor < MI:
@@ -1411,6 +1925,11 @@ def _sync_inline_buffers(state: InlineState, req_ids: list,
                 ceil_threshs[i, n_ceil, 0] = strength
                 n_ceil += 1
 
+        if req_spec:
+            exact_specs[i] = req_spec
+            if (n_constraints >= 2) or (n_constraints >= 1 and (use_renorm or exact_flag)):
+                any_exact = True
+
     # Copy to GPU (preserves memory addresses for CUDA graph replay)
     state.steer_dir[:B].copy_(steer_dir.to(dtype))
     state.steer_scale[:B].copy_(steer_scale.to(dtype))
@@ -1418,7 +1937,12 @@ def _sync_inline_buffers(state: InlineState, req_ids: list,
     state.floor_threshs[:B].copy_(floor_threshs.to(dtype))
     state.ceil_dirs[:B].copy_(ceil_dirs.to(dtype))
     state.ceil_threshs[:B].copy_(ceil_threshs.to(dtype))
+    if hasattr(state, 'interv_types'):
+        state.interv_dirs[:B].copy_(interv_dirs.to(dtype))
+        state.interv_strengths[:B].copy_(interv_strengths.to(dtype))
+        state.interv_types[:B].copy_(interv_types)
     state.renorm[:B].copy_(renorm_cpu)
+    state._exact_specs = exact_specs if any_exact else None
 
     # Zero padding beyond actual batch
     if B < MB:
@@ -1428,6 +1952,10 @@ def _sync_inline_buffers(state: InlineState, req_ids: list,
         state.floor_threshs[B:].zero_()
         state.ceil_dirs[B:].zero_()
         state.ceil_threshs[B:].zero_()
+        if hasattr(state, 'interv_types'):
+            state.interv_dirs[B:].zero_()
+            state.interv_strengths[B:].zero_()
+            state.interv_types[B:].zero_()
         state.renorm[B:].zero_()
 
 
@@ -1492,7 +2020,8 @@ def _sync_steering_buffers(steering_layer: SteeringLayer, req_ids: list,
             direction = intervention.get("direction")
             if direction is None:
                 continue
-            dirs_cpu[i, n_interv] = torch.tensor(direction, dtype=torch.float32)
+            dirs_cpu[i, n_interv] = _normalize_direction(
+                torch.tensor(direction, dtype=torch.float32))
             strengths_cpu[i, n_interv] = intervention.get("strength", 1.0)
             types_cpu[i, n_interv] = _TYPE_MAP.get(
                 intervention.get("type", "steer"), TYPE_STEER)
